@@ -1,4 +1,18 @@
-#include "terrain_noise.hlsl"
+// Built twice: chunk_compute.spv (Default world type, terrain_noise.hlsl) and chunk_compute_mc.spv (Minecraft world
+// type: chunk_compute_mc.slang defines TERRAIN_MC and includes this file). world_gen.hpp picks one per world.
+#ifndef TERRAIN_MC
+#define TERRAIN_MC 0
+#endif
+#include "terrain_noise.hlsl" // the Default heights, and perlinFbm for every type's layer dither
+#if TERRAIN_MC
+// The world seed's tables (mcseed::Tables): 4480 permutation words, then 210 sampler offsets as float bits.
+[[vk::binding(21, 0)]]
+StructuredBuffer<uint> McTables;
+static const uint MC_PERM_WORDS = 4480u;
+#define MC_PERM_WORD(i) McTables[(i)]
+#define MC_OFFSET(i) asfloat(McTables[MC_PERM_WORDS + (i)])
+#include "mc_terrain.hlsl"
+#endif
 
 static const uint CHUNK_SIZE = 32u;
 static const uint HEIGHT_STRIDE = 34u;
@@ -28,11 +42,18 @@ static const uint WORK_POOL_COMPACT_ARGS = 8u; // compactQuads: (16 clusters, wo
 static const uint WORK_POOL_MOVERS = 11u;      // live slots at or above the live count
 static const uint WORK_POOL_TASK_ARGS = 12u;   // drawMeshTasksIndirectEXT over the GPU clipmap's clusters
 
-// Layer tops: sand to 2 (beaches), grass to 320, stone to 600, snow above.
+// Layer tops and their per-column boundary shift in blocks (transitionDither) for ragged layer bands; the beach line is
+// not dithered. Per world type: worldgen::Layers in world_gen.cpp.
+#if TERRAIN_MC
+// Minecraft (vanilla y - 63): sand to 2, grass to 67 (vanilla ~130), stone to 105 (~168), snow above.
+static const int TRANSITION_HEIGHTS[3] = { 2, 67, 105 };
+static const float TRANSITION_DITHER[3] = { 0.0f, 6.0f, 6.0f };
+#else
+// Default: sand to 2 (beaches), grass to 320, stone to 600, snow above.
 static const int TRANSITION_HEIGHTS[3] = { 2, 320, 600 };
-static const int heightCount = TRANSITION_HEIGHTS.getCount();
-// Per-column boundary shift in blocks (transitionDither) for ragged layer bands; the beach line is not dithered.
 static const float TRANSITION_DITHER[3] = { 0.0f, 40.0f, 40.0f };
+#endif
+static const int heightCount = TRANSITION_HEIGHTS.getCount();
 static const float DITHER_WAVELENGTH = 160.0f;
 // Blocks of filler (dirt under grass) between a column's top block and its deep block (stone).
 static const int FILLER_DEPTH = 3;
@@ -57,6 +78,7 @@ struct DispatchParams {
   uint zBase;
   uint logBlock;    // world::kTreeLogBlock
   uint leavesBlock; // world::kTreeLeavesBlock
+  uint overrideMask; // OverrideIndex capacity - 1 (a power of two); 0: no edited voxels anywhere
 };
 
 // Heights for one 8x8 meshColumns group plus a 1-column border (AO and neighbor faces reach +-1).
@@ -168,6 +190,25 @@ RWStructuredBuffer<uint> RelocationScratch;
 [[vk::binding(18, 0)]]
 RWStructuredBuffer<QuadCluster> WaterClusters;
 
+// ---- Edited voxels (lod_overrides.hpp) ----
+// The CPU downsamples edited chunk columns into pages: per LOD chunk a w x w x 32 block of cell ids (w = 32 >> lod,
+// 1 from LOD 5 up) replacing the generated cells there, plus one "height page" per footprint (w x w column tops, in
+// cells) that generateHeights uses. OverrideIndex is an open-addressed hash (linear probing) of page keys
+// (lod_overrides.cpp pageKey); OverridePages holds the ids, two per uint (low half first).
+struct OverrideEntry {
+  uint keyLo;
+  uint keyHi;
+  uint offset; // first word in OverridePages
+  uint width;  // footprint width in cells; 0 = empty slot
+};
+[[vk::binding(19, 0)]]
+StructuredBuffer<OverrideEntry> OverrideIndex;
+[[vk::binding(20, 0)]]
+StructuredBuffer<uint> OverridePages;
+static const uint INVALID_PAGE = 0xffffffffu;
+static const int HEIGHT_PAGE_CHUNK = 0x1000; // chunkY of a footprint's height page
+static const uint OVERRIDE_MAX_PROBES = 64u;
+
 /**
  * HeightBuffer index of a padded cell.
  *
@@ -182,6 +223,44 @@ uint heightIndex(uint columnIndex, uint x, uint z) { return columnIndex * HEIGHT
 int sampleHeight(uint columnIndex, int x, int z) {
   return HeightBuffer[heightIndex(columnIndex, uint(x + 1), uint(z + 1))];
 }
+
+/** Footprint width of a page at `lod`: a chunk column (32 >> lod cells) up to LOD 5, then one cell. */
+int overrideWidth(uint lod) { return lod <= 5u ? int(CHUNK_SIZE >> lod) : 1; }
+
+/**
+ * Page of the footprint holding LOD cell (cellX, cellZ) at LOD chunk `chunkY`.
+ *
+ * @param cellX World cell x at this LOD (likewise cellZ).
+ * @return word offset of its cell (cellX, chunk-local y 0, cellZ) block, or INVALID_PAGE; `width` gets the footprint
+ *         width and `cellIndex` the cell's index in the footprint's xz layer.
+ */
+uint findOverride(uint lod, int cellX, int cellZ, int chunkY, out int width, out int cellIndex) {
+  width = overrideWidth(lod);
+  const int originX = floorDivide(cellX, width) * width;
+  const int originZ = floorDivide(cellZ, width) * width;
+  cellIndex = (cellZ - originZ) * width + (cellX - originX);
+  if (dispatchParams.overrideMask == 0u) {
+    return INVALID_PAGE;
+  }
+  // lod 3 bits | chunkY 13 bits | cellX 24 bits | cellZ 24 bits, as lod_overrides.cpp pageKey.
+  const uint keyLo = (uint(originZ) & 0xffffffu) | ((uint(originX) & 0xffu) << 24u);
+  const uint keyHi = ((uint(originX) >> 8u) & 0xffffu) | ((uint(chunkY) & 0x1fffu) << 16u) | ((lod & 7u) << 29u);
+  uint h = keyLo * 0x9e3779b1u ^ keyHi * 0x85ebca77u;
+  h ^= h >> 15u;
+  for (uint probe = 0u; probe < OVERRIDE_MAX_PROBES; ++probe) {
+    const OverrideEntry entry = OverrideIndex[(h + probe) & dispatchParams.overrideMask];
+    if (entry.width == 0u) {
+      return INVALID_PAGE;
+    }
+    if (entry.keyLo == keyLo && entry.keyHi == keyHi) {
+      return entry.offset;
+    }
+  }
+  return INVALID_PAGE;
+}
+
+/** Id of cell `index` of a page (two 16-bit ids per word). */
+uint overrideId(uint page, int index) { return (OverridePages[page + uint(index) / 2u] >> ((uint(index) & 1u) * 16u)) & 0xffffu; }
 
 /**
  * Height from the group's staged heightTile.
@@ -223,6 +302,43 @@ float transitionDither(int worldX, int worldZ, int lodScale) {
   const float wiggle = perlinFbm(float2(float(worldX), float(worldZ)), DITHER_WAVELENGTH, 2u, SEED_DITHER, lodScale).x;
   const float speckle = float(hashCell(int2(worldX, worldZ), SEED_DITHER_WHITE) >> 8u) * (2.0f / 16777216.0f) - 1.0f;
   return clamp(0.65f * wiggle + 0.35f * speckle, -1.0f, 1.0f);
+}
+
+/** Surface height of the world type (sea level 0), in blocks. `lodScale` lets the Default type skip short octaves. */
+float terrainHeight(int worldX, int worldZ, int lodScale) {
+#if TERRAIN_MC
+  return mcTerrainHeight(worldX, worldZ);
+#else
+  return sampleTerrainHeight(worldX, worldZ, lodScale);
+#endif
+}
+
+/**
+ * Tree ground at a world column and the slope the tree test uses (blocks per block).
+ * - Default: the exact height and its analytic pre-erosion slope (sampleTerrainHeightGrad).
+ * - Minecraft: read from this LOD column's stored surface (SmoothHeights, written by generateHeights this pass) at
+ *   the column's corner sample, slope by central differences. At LOD 0 that is exactly the CPU's
+ *   mcTerrainHeightGrad; coarser LODs approximate. Not re-sampled: the Minecraft height inlined at the tree sites
+ *   made meshColumns take minutes to compile.
+ *
+ * @param columnIndex The LOD column the position lies in.
+ */
+float treeGroundGrad(uint columnIndex, int4 chunkCoord, int worldX, int worldZ, out float2 grad) {
+#if TERRAIN_MC
+  const int scale = chunkCoord.w;
+  const int cellX = clamp(floorDivide(worldX - chunkCoord.x * int(CHUNK_SIZE), scale), 0, int(CHUNK_SIZE) - 1);
+  const int cellZ = clamp(floorDivide(worldZ - chunkCoord.y * int(CHUNK_SIZE), scale), 0, int(CHUNK_SIZE) - 1);
+  // Padded indices: +1 for the border.
+  const float centre = SmoothHeights[heightIndex(columnIndex, uint(cellX + 1), uint(cellZ + 1))].x;
+  const float negX = SmoothHeights[heightIndex(columnIndex, uint(cellX), uint(cellZ + 1))].x;
+  const float posX = SmoothHeights[heightIndex(columnIndex, uint(cellX + 2), uint(cellZ + 1))].x;
+  const float negZ = SmoothHeights[heightIndex(columnIndex, uint(cellX + 1), uint(cellZ))].x;
+  const float posZ = SmoothHeights[heightIndex(columnIndex, uint(cellX + 1), uint(cellZ + 2))].x;
+  grad = float2(posX - negX, posZ - negZ) * (0.5f / float(scale));
+  return centre;
+#else
+  return sampleTerrainHeightGrad(worldX, worldZ, 1, grad);
+#endif
 }
 
 /** Dithered world height of layer boundary i. */
@@ -333,7 +449,18 @@ int columnMaterialHeight(inout int cachedHeight, int4 chunkCoord, uint x, uint z
     } else {
       const int worldCellX = chunkCoord.x * int(CHUNK_SIZE) + int(x) * scale;
       const int worldCellZ = chunkCoord.y * int(CHUNK_SIZE) + int(z) * scale;
-      cachedHeight = int(floor(sampleTerrainHeight(worldCellX + scale / 2, worldCellZ + scale / 2, scale)));
+#if TERRAIN_MC
+      // The cell's stored top: re-sampling the Minecraft height here (inlined into every face) made meshColumns take
+      // minutes to compile.
+      cachedHeight = columnHeight * scale;
+#else
+#if TERRAIN_MC
+      // The cell's stored top (no Minecraft height re-sample in meshColumns, see treeGroundGrad).
+      cachedHeight = columnHeight * scale;
+#else
+      cachedHeight = int(floor(terrainHeight(worldCellX + scale / 2, worldCellZ + scale / 2, scale)));
+#endif
+#endif
     }
   }
   return cachedHeight;
@@ -552,7 +679,7 @@ int floorDivide(int value, int divisor) {
 int columnTopBlocks(int worldX, int worldZ, int scale, float bias) {
   const int originX = floorDivide(worldX, scale) * scale;
   const int originZ = floorDivide(worldZ, scale) * scale;
-  const int cells = int(floor((sampleTerrainHeight(originX, originZ, scale) - bias) / float(scale)));
+  const int cells = int(floor((terrainHeight(originX, originZ, scale) - bias) / float(scale)));
   return max(cells, floorDivide(MIN_TERRAIN_HEIGHT, scale)) * scale;
 }
 
@@ -597,9 +724,9 @@ int columnCellHeight(uint columnIndex, uint localX, uint localZ, out float surfa
       }
     }
     cells = floorDivide(lowestTop, scale); // at or below the neighbor's top, in this tile's cells
-    surface = sampleTerrainHeight(worldX, worldZ, scale);
+    surface = terrainHeight(worldX, worldZ, scale);
   } else {
-    surface = sampleTerrainHeight(worldX, worldZ, scale);
+    surface = terrainHeight(worldX, worldZ, scale);
     cells = int(floor(surface / float(scale)));
   }
   return max(cells, minimumHeight);
@@ -676,7 +803,7 @@ void stageTreeSlots(uint lane, uint tileX, uint tileZ, uint columnIndex, int4 ch
   TreeInstance tree = treeCandidate(region, lane % uint(TREE_SLOTS));
   if (tree.trunkHeight != 0) {
     float2 grad;
-    const int exactGround = int(floor(sampleTerrainHeightGrad(tree.trunkX, tree.trunkZ, 1, grad)));
+    const int exactGround = int(floor(treeGroundGrad(columnIndex, chunkCoord, tree.trunkX, tree.trunkZ, grad)));
     tree.ground = scale == 1 ? sampleHeight(columnIndex, tree.trunkX - originX, tree.trunkZ - originZ) : exactGround;
     if (!treeGroundOk(tree.ground, treeSteepness(grad.x, grad.y), tree.shape)) {
       tree.trunkHeight = 0;
@@ -715,7 +842,7 @@ void mergeCoarseTree(inout TreeColumn column, TreeCoarseLeaves leaves, bool trun
  * @param height The column's stored height, in cells.
  * @return the column's tree cells (empty past TREE_MAX_LOD).
  */
-TreeColumn computeTreeColumn(int2 tileOrigin, uint x, uint z, int4 chunkCoord, int height) {
+TreeColumn computeTreeColumn(int2 tileOrigin, uint x, uint z, uint columnIndex, int4 chunkCoord, int height) {
   TreeColumn column = { 0, 0, 0, 0u };
   const int scale = chunkCoord.w;
   if (scale > (1 << TREE_MAX_LOD)) {
@@ -747,8 +874,8 @@ TreeColumn computeTreeColumn(int2 tileOrigin, uint x, uint z, int4 chunkCoord, i
           if (steepness < 0) {
             float2 grad;
             const int ground =
-                int(floor(sampleTerrainHeightGrad(columnX + scale / 2, columnZ + scale / 2, 1, grad)));
-            if (ground < TREE_MIN_GROUND || ground > TREE_MAX_GROUND) {
+                int(floor(treeGroundGrad(columnIndex, chunkCoord, columnX + scale / 2, columnZ + scale / 2, grad)));
+            if (ground < TREE_MIN_GROUND || ground > treeMaxGround()) {
               return column;
             }
             steepness = treeSteepness(grad.x, grad.y);
@@ -783,8 +910,8 @@ TreeColumn computeTreeColumn(int2 tileOrigin, uint x, uint z, int4 chunkCoord, i
       }
       if (steepness < 0) {
         float2 grad;
-        ground = int(floor(sampleTerrainHeightGrad(columnX + scale / 2, columnZ + scale / 2, 1, grad)));
-        if (ground < TREE_MIN_GROUND || ground > TREE_MAX_GROUND) {
+        ground = int(floor(treeGroundGrad(columnIndex, chunkCoord, columnX + scale / 2, columnZ + scale / 2, grad)));
+        if (ground < TREE_MIN_GROUND || ground > treeMaxGround()) {
           return column;
         }
         steepness = treeSteepness(grad.x, grad.y);
@@ -994,9 +1121,20 @@ void generateHeights(uint3 groupThreadID: SV_GroupThreadID, uint3 groupID: SV_Gr
   GroupMemoryBarrierWithGroupSync();
   if (active) {
     float surface;
-    const int stored = columnCellHeight(columnIndex, localX, localZ, surface);
-    HeightBuffer[heightIndex(columnIndex, localX, localZ)] = stored;
+    int stored = columnCellHeight(columnIndex, localX, localZ, surface);
     const int4 chunkCoord = ChunkCoords[columnIndex];
+    {
+      // Edited footprints: their column tops (towers, pits) replace the generated ones.
+      int width;
+      int index;
+      const int cellX = chunkCoord.x * int(CHUNK_SIZE) / chunkCoord.w + int(localX) - 1;
+      const int cellZ = chunkCoord.y * int(CHUNK_SIZE) / chunkCoord.w + int(localZ) - 1;
+      const uint page = findOverride(uint(chunkCoord.z), cellX, cellZ, HEIGHT_PAGE_CHUNK, width, index);
+      if (page != INVALID_PAGE) {
+        stored = int(OverridePages[page + uint(index)]);
+      }
+    }
+    HeightBuffer[heightIndex(columnIndex, localX, localZ)] = stored;
     const int worldX = chunkCoord.x * int(CHUNK_SIZE) + (int(localX) - 1) * chunkCoord.w;
     const int worldZ = chunkCoord.y * int(CHUNK_SIZE) + (int(localZ) - 1) * chunkCoord.w;
     SmoothHeights[heightIndex(columnIndex, localX, localZ)] =
@@ -1180,6 +1318,443 @@ void rebuildFreeStack(uint3 dispatchThreadID: SV_DispatchThreadID) {
   }
 }
 
+// ---- Voxel tiles: meshColumns groups touching edited voxels ----
+// Bit y of each mask is chunk-local cell y of a tile column (10 x 10 with the border). voxelEdge: bit 0/1 opaque
+// below / above the chunk, 2/3 the same for non-opaque blocks, 4/5 for ocean.
+groupshared uint voxelTileFlag;
+groupshared uint voxelOpaque[TILE_SIZE * TILE_SIZE];
+groupshared uint voxelClear[TILE_SIZE * TILE_SIZE]; // non-opaque blocks other than the ocean (leaves, glass)
+groupshared uint voxelOcean[TILE_SIZE * TILE_SIZE];
+groupshared uint voxelEdge[TILE_SIZE * TILE_SIZE];
+groupshared uint voxelRunCount[6];
+groupshared uint voxelRunBase[6];
+groupshared uint voxelHasCutout;
+
+/** Kind of a block id: 0 air, 1 opaque, 2 non-opaque, 3 ocean. */
+uint voxelKind(uint id) {
+  if (id == 0xffffu) {
+    return 0u;
+  }
+  if (id == dispatchParams.oceanBlock) {
+    return 3u;
+  }
+  return (id & NON_OPAQUE_BLOCK_BIT) == 0u ? 1u : 2u;
+}
+
+/** Whether tile column (tx, tz) (0..9) has an opaque cell at chunk-local y (-1..32). */
+bool voxelOpaqueAt(int tx, int y, int tz) {
+  if (tx < 0 || tz < 0 || tx >= int(TILE_SIZE) || tz >= int(TILE_SIZE)) {
+    return false;
+  }
+  const uint c = uint(tz) * TILE_SIZE + uint(tx);
+  if (y < 0) {
+    return y == -1 && (voxelEdge[c] & 1u) != 0u;
+  }
+  if (y >= int(CHUNK_SIZE)) {
+    return y == int(CHUNK_SIZE) && (voxelEdge[c] & 2u) != 0u;
+  }
+  return ((voxelOpaque[c] >> uint(y)) & 1u) != 0u;
+}
+
+/** Packed corner AO of a voxel face (calculateAoWith over the voxel masks). x, z: tile column (0..9). */
+uint voxelAo(int x, int y, int z, uint normalIndex) {
+  const int3 uAxes[6] = { int3(0, 0, 1), int3(0, 0, 1), int3(1, 0, 0), int3(1, 0, 0), int3(1, 0, 0), int3(1, 0, 0) };
+  const int3 vAxes[6] = { int3(0, 1, 0), int3(0, 1, 0), int3(0, 0, -1), int3(0, 0, 1), int3(0, 1, 0), int3(0, 1, 0) };
+  const int3 normalAxes[6] = { int3(1, 0, 0),  int3(-1, 0, 0), int3(0, 1, 0),
+                               int3(0, -1, 0), int3(0, 0, 1),  int3(0, 0, -1) };
+  const int3 o = int3(x, y, z) + normalAxes[normalIndex];
+  const int3 u = uAxes[normalIndex];
+  const int3 v = vAxes[normalIndex];
+  const bool sideU0 = voxelOpaqueAt(o.x - u.x, o.y - u.y, o.z - u.z);
+  const bool sideU1 = voxelOpaqueAt(o.x + u.x, o.y + u.y, o.z + u.z);
+  const bool sideV0 = voxelOpaqueAt(o.x - v.x, o.y - v.y, o.z - v.z);
+  const bool sideV1 = voxelOpaqueAt(o.x + v.x, o.y + v.y, o.z + v.z);
+  const bool corner0 = voxelOpaqueAt(o.x - u.x - v.x, o.y - u.y - v.y, o.z - u.z - v.z);
+  const bool corner1 = voxelOpaqueAt(o.x + u.x - v.x, o.y + u.y - v.y, o.z + u.z - v.z);
+  const bool corner2 = voxelOpaqueAt(o.x + u.x + v.x, o.y + u.y + v.y, o.z + u.z + v.z);
+  const bool corner3 = voxelOpaqueAt(o.x - u.x + v.x, o.y - u.y + v.y, o.z - u.z + v.z);
+  return vertexAo(sideU0, sideV0, corner0) | (vertexAo(sideU1, sideV0, corner1) << 2u) |
+         (vertexAo(sideU1, sideV1, corner2) << 4u) | (vertexAo(sideU0, sideV1, corner3) << 6u);
+}
+
+/** Pages of a tile column for the chunks below, at and above this one (INVALID_PAGE where none). */
+struct VoxelPages {
+  uint below;
+  uint at;
+  uint above;
+  int width;
+  int index; // cell index in the footprint's xz layer
+};
+
+VoxelPages voxelPages(int4 chunkCoord, int lx, int lz, int chunkY) {
+  const uint lod = uint(chunkCoord.z);
+  const int cellX = chunkCoord.x * int(CHUNK_SIZE) / chunkCoord.w + lx;
+  const int cellZ = chunkCoord.y * int(CHUNK_SIZE) / chunkCoord.w + lz;
+  VoxelPages pages;
+  pages.below = findOverride(lod, cellX, cellZ, chunkY - 1, pages.width, pages.index);
+  pages.at = findOverride(lod, cellX, cellZ, chunkY, pages.width, pages.index);
+  pages.above = findOverride(lod, cellX, cellZ, chunkY + 1, pages.width, pages.index);
+  return pages;
+}
+
+/**
+ * Block of a tile column cell. The CPU-given region wins: a column with pages (edited footprint) takes every cell from
+ * them where a page exists and gets no noise trees; otherwise the generated terrain below the stored height, then the
+ * noise trees (only the tile's own 8x8 columns have them staged, like the heightfield path), then ocean or air.
+ * Terrain material is only resolved when `material` (the lane's own column).
+ *
+ * @param y Chunk-local cell y, -1..32.
+ * @param lx, lz Chunk-local column (may be -1 / 32: the border).
+ */
+uint voxelCell(VoxelPages pages, int y, int height, int chunkY, bool material, int lx, int lz, int4 chunkCoord,
+               inout int cachedMaterialHeight, float dither, int2 tileOrigin) {
+  const uint page = y < 0 ? pages.below : (y >= int(CHUNK_SIZE) ? pages.above : pages.at);
+  const int pageY = y < 0 ? int(CHUNK_SIZE) - 1 : (y >= int(CHUNK_SIZE) ? 0 : y);
+  if (page != INVALID_PAGE) {
+    return overrideId(page, (pageY * pages.width * pages.width) + pages.index);
+  }
+  const int worldY = chunkY * int(CHUNK_SIZE) + y;
+  if (worldY < height) {
+    return material ? faceBlockType(uint(lx), uint(lz), worldY, chunkCoord, height, cachedMaterialHeight, dither)
+                    : dispatchParams.layerDeepBlocks.x; // any opaque block
+  }
+  const bool edited = pages.below != INVALID_PAGE || pages.at != INVALID_PAGE || pages.above != INVALID_PAGE;
+  if (!edited) {
+    const uint tree = treeBlockAtColumn(tileOrigin, lx, worldY, lz);
+    if (tree != TREE_NONE) {
+      return tree == TREE_LOG ? dispatchParams.logBlock : dispatchParams.leavesBlock;
+    }
+  }
+  return worldY < floorDivide(SEA_LEVEL, chunkCoord.w) ? dispatchParams.oceanBlock : 0xffffu;
+}
+
+// Face keys for merging: block (bits 0-9) | AO (10-17) | valid (18) | may merge along u (19) / v (20).
+static const uint VOXEL_KEY_VALID = 1u << 18u;
+static const uint VOXEL_MERGE_U = 1u << 19u;
+static const uint VOXEL_MERGE_V = 1u << 20u;
+static const uint VOXEL_MODE_RECORD = 0u;
+static const uint VOXEL_MODE_COUNT = 1u;
+static const uint VOXEL_MODE_WRITE = 2u;
+
+groupshared uint voxelLevelKey[64];
+groupshared uint voxelLevelRun[64];
+groupshared uint voxelFlatLevels[3]; // levels with +Y / -Y / ocean surface faces anywhere in the tile
+
+// What one lane needs to evaluate its own column's faces.
+struct VoxelLane {
+  uint lane;
+  uint2 thread;
+  uint x;
+  uint z;
+  int tx; // tile column (0..9)
+  int tz;
+  VoxelPages pages;
+  int height;
+  float dither;
+  int chunkY;
+  int4 chunkCoord;
+  int2 tileOrigin;
+};
+
+/** Merge key of this lane's face at cell y facing `normalIndex` (block, AO, allowed merge axes). */
+uint voxelFaceKey(VoxelLane l, int y, uint normalIndex, inout int cachedMaterialHeight) {
+  const uint block = voxelCell(l.pages, y, l.height, l.chunkY, true, int(l.x), int(l.z), l.chunkCoord,
+                               cachedMaterialHeight, l.dither, l.tileOrigin);
+  const uint ao = voxelAo(l.tx, y, l.tz, normalIndex);
+  return block | (ao << 10u) | VOXEL_KEY_VALID | (aoConstantAlongU(ao) ? VOXEL_MERGE_U : 0u) |
+         (aoConstantAlongV(ao) ? VOXEL_MERGE_V : 0u);
+}
+
+/** Whether lane `other` recorded run descriptor `desc` for side direction f. */
+bool voxelLaneHasRun(uint f, uint other, uint desc) {
+  [unroll]
+  for (uint slot = 0u; slot < SIDE_RUN_SLOTS; ++slot) {
+    if (sideRunDescs[sideRunSlot(f, other, slot)] == desc) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Side faces of one direction (f: -X, +X, -Z, +Z): runs of equal keys up the column (AO constant along y), merged
+ * across lanes along the greedy axis (z for x faces, x for z faces) when the neighbour has the identical run among
+ * its recorded slots. RECORD stores this lane's first runs, COUNT counts quads, WRITE writes them from outputIndex.
+ *
+ * @return runs (RECORD) or quads.
+ */
+uint voxelSideFaces(uint mode, uint f, VoxelLane l, uint bits, uint outputIndex) {
+  const uint runNormals[4] = { 1u, 0u, 5u, 4u };
+  const uint normalIndex = runNormals[f];
+  const uint step = f < 2u ? 8u : 1u;
+  const uint position = f < 2u ? l.thread.y : l.thread.x;
+  int cachedMaterialHeight = NO_MATERIAL_HEIGHT;
+  uint run = 0u;
+  uint quads = 0u;
+  while (bits != 0u) {
+    const int y = int(firstbitlow(bits));
+    const uint key = voxelFaceKey(l, y, normalIndex, cachedMaterialHeight);
+    uint length = 1u;
+    if ((key & VOXEL_MERGE_V) != 0u) {
+      while (y + int(length) < int(CHUNK_SIZE) && ((bits >> uint(y + int(length))) & 1u) != 0u &&
+             voxelFaceKey(l, y + int(length), normalIndex, cachedMaterialHeight) == key) {
+        ++length;
+      }
+    }
+    bits &= length >= 32u ? 0u : ~(((1u << length) - 1u) << uint(y));
+    const uint desc = 0x80000000u | ((key & 0x1fffffu) << 10u) | ((length - 1u) << 5u) | uint(y);
+    const bool shared = run < SIDE_RUN_SLOTS;
+    ++run;
+    if (mode == VOXEL_MODE_RECORD) {
+      if (shared) {
+        sideRunDescs[sideRunSlot(f, l.lane, run - 1u)] = desc;
+      }
+      continue;
+    }
+    const bool mergesU = shared && (key & VOXEL_MERGE_U) != 0u;
+    if (mergesU && position > 0u && voxelLaneHasRun(f, l.lane - step, desc)) {
+      continue; // covered by the previous lane's quad
+    }
+    uint width = 1u;
+    if (mergesU) {
+      while (position + width < 8u && voxelLaneHasRun(f, l.lane + step * width, desc)) {
+        ++width;
+      }
+    }
+    if (mode == VOXEL_MODE_WRITE) {
+      writeQuad(outputIndex + quads, l.x, uint(y), l.z, normalIndex, (key >> 10u) & 0xffu, key & 0x3ffu, length, width,
+                l.chunkY, l.chunkCoord);
+    }
+    ++quads;
+  }
+  return mode == VOXEL_MODE_RECORD ? run : quads;
+}
+
+/**
+ * Horizontal faces of one kind (0: +Y, 1: -Y, 2: ocean surface), level by level: x runs within each 8-lane row, then
+ * identical runs stacked along z (like meshColumns' top faces). Group-uniform loop over the levels that have faces.
+ *
+ * @return quads this lane writes.
+ */
+uint voxelFlatFaces(uint mode, uint kind, VoxelLane l, uint bits, uint outputIndex) {
+  const uint normalIndex = kind == 1u ? 3u : 2u;
+  int cachedMaterialHeight = NO_MATERIAL_HEIGHT;
+  uint quads = 0u;
+  uint levels = voxelFlatLevels[kind];
+  while (levels != 0u) {
+    const int y = int(firstbitlow(levels));
+    levels &= levels - 1u;
+    uint key = 0u;
+    if (((bits >> uint(y)) & 1u) != 0u) {
+      key = kind == 2u ? (dispatchParams.oceanBlock | VOXEL_KEY_VALID | VOXEL_MERGE_U | VOXEL_MERGE_V)
+                       : voxelFaceKey(l, y, normalIndex, cachedMaterialHeight);
+    }
+    voxelLevelKey[l.lane] = key;
+    GroupMemoryBarrierWithGroupSync();
+    uint length = 0u;
+    if (key != 0u) {
+      const bool mergeU = (key & VOXEL_MERGE_U) != 0u;
+      if (!(mergeU && l.thread.x > 0u && voxelLevelKey[l.lane - 1u] == key)) {
+        length = 1u;
+        while (mergeU && l.thread.x + length < 8u && voxelLevelKey[l.lane + length] == key) {
+          ++length;
+        }
+      }
+    }
+    voxelLevelRun[l.lane] = length;
+    GroupMemoryBarrierWithGroupSync();
+    if (length != 0u) {
+      const bool mergeV = (key & VOXEL_MERGE_V) != 0u;
+      const bool covered = mergeV && l.thread.y > 0u && voxelLevelRun[l.lane - 8u] == length &&
+                           voxelLevelKey[l.lane - 8u] == key;
+      if (!covered) {
+        uint width = 1u;
+        while (mergeV && l.thread.y + width < 8u && voxelLevelRun[l.lane + 8u * width] == length &&
+               voxelLevelKey[l.lane + 8u * width] == key) {
+          ++width;
+        }
+        if (mode == VOXEL_MODE_WRITE) {
+          // +Y quads extend toward -z from the written cell (its last row), -Y quads toward +z (its first row).
+          const uint writeZ = kind == 1u ? l.z : l.z + width - 1u;
+          writeQuad(outputIndex + quads, l.x, uint(y), writeZ, normalIndex, kind == 2u ? 0u : (key >> 10u) & 0xffu,
+                    key & 0x3ffu, length, width, l.chunkY, l.chunkCoord);
+        }
+        ++quads;
+      }
+    }
+    GroupMemoryBarrierWithGroupSync(); // the next level reuses the shared keys and runs
+  }
+  return quads;
+}
+
+/**
+ * Mesh one 8x8 tile of a chunk from voxels (some of them CPU-given pages): masks for the tile and its border, then
+ * merged quads per visible face (runs +Y, -X, +X, -Z, +Z, -Y like meshColumns) and the merged ocean surface into
+ * WaterClusters.
+ */
+void meshVoxelTile(uint lane, uint2 thread, uint tileX, uint tileZ, uint clusterIndex, uint workSlot, int chunkY,
+                   int4 chunkCoord, uint columnIndex, int2 tileOrigin) {
+  const int chunkBottom = chunkY * int(CHUNK_SIZE);
+  // Masks of the 10x10 columns.
+  for (uint c = lane; c < TILE_SIZE * TILE_SIZE; c += 64u) {
+    const int lx = tileOrigin.x + int(c % TILE_SIZE);
+    const int lz = tileOrigin.y + int(c / TILE_SIZE);
+    const VoxelPages pages = voxelPages(chunkCoord, lx, lz, chunkY);
+    const int height = tileHeight(tileOrigin, lx, lz);
+    int unusedCache = NO_MATERIAL_HEIGHT;
+    uint masks[3] = { 0u, 0u, 0u };
+    uint edge = 0u;
+    for (int y = -1; y <= int(CHUNK_SIZE); ++y) {
+      const uint kind =
+          voxelKind(voxelCell(pages, y, height, chunkY, false, lx, lz, chunkCoord, unusedCache, 0.0f, tileOrigin));
+      if (kind == 0u) {
+        continue;
+      }
+      if (y < 0 || y >= int(CHUNK_SIZE)) {
+        edge |= 1u << ((kind - 1u) * 2u + (y < 0 ? 0u : 1u));
+      } else {
+        masks[kind - 1u] |= 1u << uint(y);
+      }
+    }
+    voxelOpaque[c] = masks[0];
+    voxelClear[c] = masks[1];
+    voxelOcean[c] = masks[2];
+    voxelEdge[c] = edge;
+  }
+  [unroll]
+  for (uint f = 0u; f < 4u; ++f) {
+    [unroll]
+    for (uint slot = 0u; slot < SIDE_RUN_SLOTS; ++slot) {
+      sideRunDescs[sideRunSlot(f, lane, slot)] = 0u;
+    }
+  }
+  if (lane < 6u) {
+    voxelRunCount[lane] = 0u;
+  }
+  if (lane < 3u) {
+    voxelFlatLevels[lane] = 0u;
+  }
+  if (lane == 0u) {
+    voxelHasCutout = 0u;
+    waterQuadCount = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  VoxelLane l;
+  l.lane = lane;
+  l.thread = thread;
+  l.x = tileX * 8u + thread.x;
+  l.z = tileZ * 8u + thread.y;
+  l.tx = int(l.x) - tileOrigin.x;
+  l.tz = int(l.z) - tileOrigin.y;
+  l.pages = voxelPages(chunkCoord, int(l.x), int(l.z), chunkY);
+  l.height = tileHeight(tileOrigin, int(l.x), int(l.z));
+  l.dither = transitionDither(chunkCoord.x * int(CHUNK_SIZE) + int(l.x) * chunkCoord.w + chunkCoord.w / 2,
+                              chunkCoord.y * int(CHUNK_SIZE) + int(l.z) * chunkCoord.w + chunkCoord.w / 2, chunkCoord.w);
+  l.chunkY = chunkY;
+  l.chunkCoord = chunkCoord;
+  l.tileOrigin = tileOrigin;
+
+  const uint c = uint(l.tz) * TILE_SIZE + uint(l.tx);
+  const uint opaque = voxelOpaque[c];
+  const uint clear = voxelClear[c];
+  const uint ocean = voxelOcean[c];
+  const uint edge = voxelEdge[c];
+  const uint aboveOpaque = (opaque >> 1u) | ((edge & 2u) != 0u ? 0x80000000u : 0u);
+  const uint aboveClear = (clear >> 1u) | ((edge & 8u) != 0u ? 0x80000000u : 0u);
+  const uint aboveOcean = (ocean >> 1u) | ((edge & 32u) != 0u ? 0x80000000u : 0u);
+  const uint belowOpaque = (opaque << 1u) | ((edge & 1u) != 0u ? 1u : 0u);
+  const uint belowClear = (clear << 1u) | ((edge & 4u) != 0u ? 1u : 0u);
+  // Visible faces: opaque cells against anything not opaque, non-opaque cells against air and the ocean.
+  const uint neighbors[4] = { c - 1u, c + 1u, c - TILE_SIZE, c + TILE_SIZE };
+  uint sideFaces[4];
+  [unroll]
+  for (uint f = 0u; f < 4u; ++f) {
+    const uint n = neighbors[f];
+    sideFaces[f] = (opaque & ~voxelOpaque[n]) | (clear & ~(voxelOpaque[n] | voxelClear[n]));
+  }
+  const uint upFaces = (opaque & ~aboveOpaque) | (clear & ~(aboveOpaque | aboveClear));
+  const uint downFaces = (opaque & ~belowOpaque) | (clear & ~(belowOpaque | belowClear));
+  const uint water = ocean & ~(aboveOpaque | aboveClear | aboveOcean);
+  InterlockedOr(voxelFlatLevels[0], upFaces);
+  InterlockedOr(voxelFlatLevels[1], downFaces);
+  InterlockedOr(voxelFlatLevels[2], water);
+  if (clear != 0u) {
+    InterlockedOr(voxelHasCutout, 1u);
+  }
+  [unroll]
+  for (uint f = 0u; f < 4u; ++f) {
+    voxelSideFaces(VOXEL_MODE_RECORD, f, l, sideFaces[f], 0u);
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  // Count, then reserve each run's quads.
+  uint counts[6];
+  counts[0] = voxelFlatFaces(VOXEL_MODE_COUNT, 0u, l, upFaces, 0u);
+  [unroll]
+  for (uint f = 0u; f < 4u; ++f) {
+    counts[f + 1u] = voxelSideFaces(VOXEL_MODE_COUNT, f, l, sideFaces[f], 0u);
+  }
+  counts[5] = voxelFlatFaces(VOXEL_MODE_COUNT, 1u, l, downFaces, 0u);
+  const uint waterCount = voxelFlatFaces(VOXEL_MODE_COUNT, 2u, l, water, 0u);
+  uint laneBase[6];
+  [unroll]
+  for (uint run = 0u; run < 6u; ++run) {
+    InterlockedAdd(voxelRunCount[run], counts[run], laneBase[run]);
+  }
+  uint waterSlot = 0u;
+  InterlockedAdd(waterQuadCount, waterCount, waterSlot);
+  GroupMemoryBarrierWithGroupSync();
+  if (lane == 0u) {
+    uint total = 0u;
+    for (uint run = 0u; run < 6u; ++run) {
+      voxelRunBase[run] = total;
+      total += voxelRunCount[run];
+    }
+    uint base = 0u;
+    InterlockedAdd(QuadCount[0], total, base);
+    InterlockedAdd(QuadCount[1], total);
+    groupOutputBase = base;
+    uint waterBase = 0u;
+    if (waterQuadCount != 0u) {
+      InterlockedAdd(QuadCount[0], waterQuadCount, waterBase);
+      InterlockedAdd(QuadCount[1], waterQuadCount);
+    }
+    waterOutputBase = waterBase;
+    const float tileScale = float(chunkCoord.w);
+    const float3 boundsMin = float3(float(chunkCoord.x * int(CHUNK_SIZE)) + float(tileX * 8u) * tileScale,
+                                    float(chunkBottom) * tileScale,
+                                    float(chunkCoord.y * int(CHUNK_SIZE)) + float(tileZ * 8u) * tileScale);
+    QuadCluster cluster;
+    cluster.base = base;
+    cluster.counts01 = voxelRunCount[0] | (voxelRunCount[1] << 16u);
+    cluster.counts23 = voxelRunCount[2] | (voxelRunCount[3] << 16u);
+    cluster.counts45 = voxelRunCount[4] | (voxelRunCount[5] << 16u);
+    cluster.boundsMin = float4(boundsMin, 0.0f);
+    cluster.boundsMax = float4(boundsMin + float3(8.0f, float(CHUNK_SIZE), 8.0f) * tileScale,
+                               voxelHasCutout != 0u ? 1.0f : 0.0f);
+    Clusters[clusterIndex] = cluster;
+    QuadCluster waterCluster;
+    waterCluster.base = waterBase;
+    waterCluster.counts01 = waterQuadCount;
+    waterCluster.counts23 = 0u;
+    waterCluster.counts45 = 0u;
+    waterCluster.boundsMin = float4(boundsMin, 0.0f);
+    waterCluster.boundsMax = float4(boundsMin + float3(8.0f, float(CHUNK_SIZE), 8.0f) * tileScale, 0.0f);
+    WaterClusters[clusterIndex] = waterCluster;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  // Write.
+  voxelFlatFaces(VOXEL_MODE_WRITE, 0u, l, upFaces, groupOutputBase + voxelRunBase[0] + laneBase[0]);
+  [unroll]
+  for (uint f = 0u; f < 4u; ++f) {
+    voxelSideFaces(VOXEL_MODE_WRITE, f, l, sideFaces[f], groupOutputBase + voxelRunBase[f + 1u] + laneBase[f + 1u]);
+  }
+  voxelFlatFaces(VOXEL_MODE_WRITE, 1u, l, downFaces, groupOutputBase + voxelRunBase[5] + laneBase[5]);
+  voxelFlatFaces(VOXEL_MODE_WRITE, 2u, l, water, waterOutputBase + waterSlot);
+}
+
 /**
  * Mesh one 8x8-column tile of one chunk (one thread per column): greedy-merged top and side faces, tree faces and
  * the ocean surface, written as one QuadCluster (six direction runs) plus one WaterClusters entry. Dispatched
@@ -1216,6 +1791,9 @@ void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadI
     heightTile[i] = sampleHeight(columnIndex, tileOrigin.x + int(i % TILE_SIZE), tileOrigin.y + int(i / TILE_SIZE));
   }
   stageTreeSlots(lane, tileX, tileZ, columnIndex, ChunkCoords[columnIndex]);
+  if (lane == 0u) {
+    voxelTileFlag = 0u;
+  }
   GroupMemoryBarrierWithGroupSync();
 
   const int height = tileHeight(tileOrigin, int(x), int(z));
@@ -1231,11 +1809,30 @@ void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadI
   int cachedMaterialHeight = NO_MATERIAL_HEIGHT;
 
   // This column's trees, for the whole group (read across lanes after the barrier below).
-  const TreeColumn treeColumn = computeTreeColumn(tileOrigin, x, z, chunkCoord, height);
+  const TreeColumn treeColumn = computeTreeColumn(tileOrigin, x, z, columnIndex, chunkCoord, height);
   treeLogLo[lane] = treeColumn.logLo;
   treeLogHi[lane] = treeColumn.logHi;
   treeLeafBase[lane] = treeColumn.leafBase;
   treeLeafMask[lane] = treeColumn.leafMask;
+
+  // Tiles touching edited voxels (pages at this chunk or the ones above / below) are meshed as voxels; the barrier
+  // also publishes the tree columns staged above.
+  if (dispatchParams.overrideMask != 0u) {
+    const int4 coord = ChunkCoords[columnIndex];
+    for (uint c = lane; c < TILE_SIZE * TILE_SIZE; c += 64u) {
+      const VoxelPages pages = voxelPages(coord, tileOrigin.x + int(c % TILE_SIZE), tileOrigin.y + int(c / TILE_SIZE), chunkY);
+      if (pages.below != INVALID_PAGE || pages.at != INVALID_PAGE || pages.above != INVALID_PAGE) {
+        InterlockedOr(voxelTileFlag, 1u);
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (voxelTileFlag != 0u) {
+      meshVoxelTile(lane, groupThreadID.xy, tileX, tileZ, workSlot * 16u + groupID.x, workSlot, chunkY, coord,
+                    columnIndex, tileOrigin);
+      return;
+    }
+  }
+
 
   // Top faces merge along x within the group's 8-column rows: a column whose left neighbour has an identical top
   // face (height, block, AO constant along x) is covered by that neighbour's quad.

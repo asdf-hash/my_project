@@ -4,6 +4,7 @@
 #include "cpu_mesher.hpp"
 #include "simd.hpp"
 #include "terrain_cpu.hpp"
+#include "world_gen.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -97,6 +98,7 @@ void fillChunk(const Column &column, int32_t chunkY, const TerrainBlockIds &ids,
                                      simd::select(layer == I8(2), I8(table[2]), I8(table[3]))));
   };
 
+  const worldgen::Layers &layers = worldgen::activeLayers();
   for (int32_t z = 0; z < N; ++z) {
     for (int32_t x = 0; x < N; ++x) {
       const int32_t height = column.height(x, z);
@@ -110,8 +112,7 @@ void fillChunk(const Column &column, int32_t chunkY, const TerrainBlockIds &ids,
       const float dither = column.dither[z * N + x];
       std::array<int32_t, 3> transition{};
       for (size_t t = 0; t < transition.size(); ++t) {
-        transition[t] =
-            world::kTransitionHeights[t] + static_cast<int32_t>(std::round(dither * world::kTransitionDither[t]));
+        transition[t] = layers.heights[t] + static_cast<int32_t>(std::round(dither * layers.dither[t]));
       }
       const I8 h(height);
       for (int32_t y0 = 0; y0 < N; y0 += 8) {
@@ -190,7 +191,68 @@ std::shared_ptr<Column> cloneColumn(const Column &source) {
   return column;
 }
 
+/**
+ * Replace a generated column's voxels with saved ones: chunks are materialized (so unsaved slots in between follow
+ * the heightmap as before), overwritten, and their masks, non-opaque counts and the sky tops rebuilt.
+ */
+void applySaved(Column &column, const save::SavedColumn &saved, const TerrainBlockIds &ids) {
+  for (size_t i = 0; i < saved.chunks.size(); ++i) {
+    if (saved.chunks[i] == nullptr) {
+      continue;
+    }
+    const int32_t chunkY = saved.firstChunkY + static_cast<int32_t>(i);
+    materialize(column, chunkY, ids);
+    VoxelChunk &voxels = *column.chunks[static_cast<size_t>(chunkY - column.firstChunkY)];
+    voxels.ids = *saved.chunks[i];
+    voxels.solid.fill(0u);
+    voxels.ocean.fill(0u);
+    voxels.nonOpaqueCount = 0;
+    for (int32_t lz = 0; lz < N; ++lz) {
+      for (int32_t lx = 0; lx < N; ++lx) {
+        uint32_t solid = 0u;
+        uint32_t ocean = 0u;
+        for (int32_t ly = 0; ly < N; ++ly) {
+          const uint16_t id = voxels.ids[VoxelChunk::index(lx, ly, lz)];
+          if (blocks::isOpaque(id)) {
+            solid |= 1u << ly;
+          } else if (id == ids.ocean && id != kAir) {
+            ocean |= 1u << ly;
+          } else if (id != kAir) {
+            ++voxels.nonOpaqueCount;
+          }
+        }
+        voxels.solid[lz * N + lx] = solid;
+        voxels.ocean[lz * N + lx] = ocean;
+      }
+    }
+  }
+  for (int32_t lz = 0; lz < N; ++lz) {
+    for (int32_t lx = 0; lx < N; ++lx) {
+      column.rescanSkyTop(lx, lz);
+    }
+  }
+  column.edited = true;
+}
+
 } // namespace
+
+std::shared_ptr<Column> generateSavedColumn(int32_t cx, int32_t cz, const TerrainBlockIds &ids,
+                                            const save::SavedColumn &saved) {
+  std::shared_ptr<Column> column = generateColumn(cx, cz, ids);
+  applySaved(*column, saved, ids);
+  return column;
+}
+
+void columnChunkIds(const Column &column, int32_t chunkY, const TerrainBlockIds &ids,
+                    std::array<uint16_t, kVoxelsPerChunk> &out) {
+  if (const VoxelChunk *voxels = column.chunk(chunkY)) {
+    out = voxels->ids;
+    return;
+  }
+  auto filled = std::make_unique_for_overwrite<VoxelChunk>();
+  fillChunk(column, chunkY, ids, *filled);
+  out = filled->ids;
+}
 
 std::shared_ptr<Column> generateColumn(int32_t cx, int32_t cz, const TerrainBlockIds &ids) {
   auto column = std::make_shared<Column>();
@@ -355,11 +417,25 @@ void CpuWorld::update(ChunkXZ desiredCenter, const std::vector<ChunkXZ> &pinnedC
     columns_[key(cx, cz)] = result.column;
     events_.push_back({cx, cz, false, false, std::move(result.meshes)});
     arrived.push_back({cx, cz});
+    flowCandidates_.insert(flowCandidates_.end(), result.flow.begin(), result.flow.end());
   }
   if (!arrived.empty()) {
     EditBatch batch;
     for (const ChunkXZ &arrivedXZ : arrived) {
       refreshEditedNeighbors(arrivedXZ[0], arrivedXZ[1], batch);
+      // A restored (edited) column: loaded neighbors meshed their facing faces against its generated terrain.
+      if (columns_.at(key(arrivedXZ[0], arrivedXZ[1]))->edited) {
+        for (const auto &[dx, dz] : {std::pair{1, 0}, std::pair{-1, 0}, std::pair{0, 1}, std::pair{0, -1}}) {
+          const Column *neighbor = loadedColumn(arrivedXZ[0] + dx, arrivedXZ[1] + dz, batch);
+          if (neighbor == nullptr) {
+            continue;
+          }
+          for (int32_t cy = neighbor->firstChunkY;
+               cy < neighbor->firstChunkY + static_cast<int32_t>(neighbor->chunks.size()); ++cy) {
+            batch.dirtyChunks.push_back({arrivedXZ[0] + dx, arrivedXZ[1] + dz, cy});
+          }
+        }
+      }
     }
     publish(batch);
   }
@@ -371,6 +447,14 @@ void CpuWorld::update(ChunkXZ desiredCenter, const std::vector<ChunkXZ> &pinnedC
       continue;
     }
     events_.push_back({column.cx, column.cz, true, false, {}});
+    if (unloadHook_ && column.edited) {
+      unloadHook_(it->second);
+    }
+    if (store_ != nullptr && column.edited) {
+      store_->storeColumn(it->second, flowIn(column.cx, column.cz, true));
+    } else {
+      flowIn(column.cx, column.cz, true); // dropped: nothing saves them
+    }
     {
       std::lock_guard lock(mutex_);
       generated_.erase(it->first);
@@ -554,6 +638,46 @@ bool CpuWorld::placeBlock(int32_t x, int32_t y, int32_t z, uint16_t id) {
   }
   editCell(x, y, z, id);
   return true;
+}
+
+size_t CpuWorld::fillBox(const BlockXYZ &min, const BlockXYZ &max, uint16_t id) {
+  EditBatch batch;
+  size_t changed = 0;
+  for (int32_t z = min[2]; z <= max[2]; ++z) {
+    for (int32_t x = min[0]; x <= max[0]; ++x) {
+      const int32_t cx = floorDiv(x, N);
+      const int32_t cz = floorDiv(z, N);
+      if (!columnLoaded(cx, cz)) {
+        continue;
+      }
+      Column &column = editableColumn(cx, cz, batch);
+      column.edited = true;
+      const int32_t lx = x - cx * N;
+      const int32_t lz = z - cz * N;
+      const int32_t oldSkyTop = column.skyTop[lz * N + lx];
+      int32_t low = std::numeric_limits<int32_t>::max();
+      int32_t high = std::numeric_limits<int32_t>::min();
+      for (int32_t y = std::max(min[1], world::kMinTerrainHeight); y <= std::min(max[1], world::kMaxTerrainHeight - 1); ++y) {
+        if (column.blockId(lx, y, lz) == id) {
+          continue;
+        }
+        setCell(column, lx, y, lz, id);
+        touchCell(x, y, z, batch);
+        low = std::min(low, y);
+        high = std::max(high, y);
+        ++changed;
+        if (id == kAir && y < world::kSeaLevel && ids_.ocean != kAir) {
+          flowCandidates_.push_back({x, y, z});
+        }
+      }
+      if (low <= high) {
+        const int32_t newSkyTop = column.skyTop[lz * N + lx];
+        touchLight(x, z, std::min({low, oldSkyTop, newSkyTop}), std::max({high, oldSkyTop, newSkyTop}), batch);
+      }
+    }
+  }
+  publish(batch);
+  return changed;
 }
 
 void CpuWorld::editCell(int32_t x, int32_t y, int32_t z, uint16_t id) {
@@ -834,6 +958,31 @@ std::optional<uint32_t> CpuWorld::skyLightAt(int32_t x, int32_t y, int32_t z) co
   return cpuworld::skyLightAt(nb, x - cx * N, y, z - cz * N);
 }
 
+std::vector<BlockXYZ> CpuWorld::flowIn(int32_t cx, int32_t cz, bool take) {
+  std::vector<BlockXYZ> inside;
+  const auto within = [&](const BlockXYZ &cell) { return floorDiv(cell[0], N) == cx && floorDiv(cell[2], N) == cz; };
+  for (const BlockXYZ &cell : flowCandidates_) {
+    if (within(cell)) {
+      inside.push_back(cell);
+    }
+  }
+  if (take) {
+    std::erase_if(flowCandidates_, within);
+  }
+  return inside;
+}
+
+void CpuWorld::saveLoaded() {
+  if (store_ == nullptr) {
+    return;
+  }
+  for (const auto &[columnKey, column] : columns_) {
+    if (column->edited) {
+      store_->storeColumn(column, flowIn(column->cx, column->cz, false));
+    }
+  }
+}
+
 bool CpuWorld::columnLoaded(int32_t cx, int32_t cz) const { return columns_.contains(key(cx, cz)); }
 
 bool CpuWorld::squareLoaded(ChunkXZ center) const {
@@ -879,7 +1028,17 @@ void CpuWorld::workerMain(std::stop_token stop) {
       queue_.pop_front();
     }
 
-    std::shared_ptr<const Column> column = generateColumn(job[0], job[1], ids_);
+    std::vector<BlockXYZ> restoredFlow;
+    std::shared_ptr<const Column> column = [&] {
+      std::shared_ptr<Column> generated = generateColumn(job[0], job[1], ids_);
+      if (store_ != nullptr) {
+        if (std::optional<save::SavedColumn> saved = store_->loadColumn(job[0], job[1])) {
+          applySaved(*generated, *saved, ids_);
+          restoredFlow = std::move(saved->flow);
+        }
+      }
+      return generated;
+    }();
     Neighborhood nb; // nb: neighborhood
     std::array<std::shared_ptr<const Column>, 9> keepAlive; // pins the neighbors nb points to after unlocking
     {
@@ -914,7 +1073,7 @@ void CpuWorld::workerMain(std::stop_token stop) {
       wanted_.erase(wanted);
     }
     if (keep) {
-      results_.push_back({std::move(column), std::move(meshes)});
+      results_.push_back({std::move(column), std::move(meshes), std::move(restoredFlow)});
     } else {
       generated_.erase(key(job[0], job[1]));
     }

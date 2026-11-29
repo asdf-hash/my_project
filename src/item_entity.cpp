@@ -1,6 +1,7 @@
 #include "item_entity.hpp"
 
 #include "job_pool.hpp"
+#include "world_save.hpp"
 
 #include <algorithm>
 #include <array>
@@ -557,6 +558,73 @@ void ItemEntityWorld::tick(const collision::CellQuery &world, JobPool *pool, con
     collect(*collector);
   }
   removeDead();
+}
+
+std::vector<std::uint8_t> ItemEntityWorld::saveColumn(std::int32_t cx, std::int32_t cz, std::int32_t chunkSize,
+                                                     bool remove) {
+  save::Writer out;
+  std::uint32_t count = 0;
+  out.put(count);
+  for (std::size_t i = 0; i < size(); ++i) {
+    if ((flags[i] & kDead) != 0 || cellOf(position[i].x / chunkSize) != cx || cellOf(position[i].z / chunkSize) != cz) {
+      continue;
+    }
+    out.put(position[i]);
+    out.put(glm::dvec4(orientation[i].x, orientation[i].y, orientation[i].z, orientation[i].w));
+    out.put(velocity[i]);
+    out.put(angularVelocity[i]);
+    out.put(density[i]);
+    out.put(stack[i]);
+    out.put(age[i]);
+    out.put(pickupDelay[i]);
+    out.put(static_cast<std::uint8_t>(flags[i] & (kOnGround | kAsleep)));
+    ++count;
+    if (remove) {
+      flags[i] |= kDead;
+    }
+  }
+  if (remove) {
+    removeDead();
+  }
+  if (count == 0) {
+    return {};
+  }
+  std::memcpy(out.bytes.data(), &count, sizeof(count));
+  return std::move(out.bytes);
+}
+
+void ItemEntityWorld::loadSaved(const std::vector<std::uint8_t> &bytes) {
+  save::Reader in{.data = bytes.data(), .size = bytes.size()};
+  const auto count = in.get<std::uint32_t>();
+  for (std::uint32_t n = 0; n < count && in.ok; ++n) {
+    const auto center = in.get<glm::dvec3>();
+    const auto q = in.get<glm::dvec4>();
+    const auto linear = in.get<glm::dvec3>();
+    const auto spin = in.get<glm::dvec3>();
+    const auto bodyDensity = in.get<double>();
+    const auto item = in.get<ItemStack>();
+    const auto savedAge = in.get<std::int32_t>();
+    const auto delay = in.get<std::int32_t>();
+    const auto savedFlags = in.get<std::uint8_t>();
+    if (!in.ok) {
+      break;
+    }
+    spawn(center, linear, spin, bodyDensity, item, delay, static_cast<std::uint32_t>(n));
+    const std::size_t i = size() - 1;
+    orientation[i] = previousOrientation[i] = glm::normalize(glm::dquat(q.w, q.x, q.y, q.z));
+    age[i] = savedAge;
+    flags[i] = savedFlags;
+  }
+}
+
+std::vector<std::array<std::int32_t, 2>> ItemEntityWorld::occupiedColumns(std::int32_t chunkSize) const {
+  std::vector<std::array<std::int32_t, 2>> columns;
+  for (std::size_t i = 0; i < size(); ++i) {
+    columns.push_back({cellOf(position[i].x / chunkSize), cellOf(position[i].z / chunkSize)});
+  }
+  std::ranges::sort(columns);
+  columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+  return columns;
 }
 
 void ItemEntityWorld::wakeAround(std::int32_t x, std::int32_t y, std::int32_t z) {

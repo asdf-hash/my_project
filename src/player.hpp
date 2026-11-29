@@ -80,6 +80,13 @@ public:
    */
   void update(GLFWwindow *window, float deltaTime, const Camera &camera, const cpuworld::CpuWorld &world);
 
+  /**
+   * Restore a saved player: feet position, spawn point, health and game mode; physics waits for the terrain.
+   */
+  void restore(const glm::dvec3 &feet, const glm::dvec3 &spawn, float health, GameMode mode);
+  /** Respawn point. */
+  const glm::dvec3 &spawnPosition() const { return spawnPoint; }
+
   /** Times the player died (the renderer drops the inventory when it changes). */
   std::uint32_t deathCount() const { return deaths; }
   /** Feet position at the last death. */

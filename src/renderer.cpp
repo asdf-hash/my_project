@@ -7,12 +7,16 @@
 #include "gui.hpp"
 #include "inventory.hpp"
 #include "item_entity.hpp"
+#include "lod_overrides.hpp"
 #include "job_pool.hpp"
 #include "screens.hpp"
 #include "lod.hpp"
 #include "player.hpp"
 #include "terrain_cpu.hpp"
 #include "world.hpp"
+#include "world_save.hpp"
+#include "world_gen.hpp"
+#include "world_select.hpp"
 
 #include <algorithm>
 #include <array>
@@ -83,6 +87,8 @@ struct alignas(16) UniformBufferObject {
   glm::mat4 cullMvp;      // task-shader frustum test: mvp, or the frozen one while LOD freeze (G) is on
   glm::vec4 cullCameraPosition; // run / quad facing tests: camera, or the frozen eye
   glm::mat4 cullPreviousMvp;    // Hi-Z test: the matrices the Hi-Z was built with (frozen with it under G)
+  glm::vec4 layerHeights;       // xyz: the world type's layer tops (smooth mode)
+  glm::vec4 layerDither;        // xyz: their per-column dither
 };
 static_assert(offsetof(UniformBufferObject, previousMvp) == 64);
 static_assert(offsetof(UniformBufferObject, renderSize) == 128);
@@ -96,7 +102,9 @@ static_assert(offsetof(UniformBufferObject, hzbParams) == 192);
 static_assert(offsetof(UniformBufferObject, cullMvp) == 208);
 static_assert(offsetof(UniformBufferObject, cullCameraPosition) == 272);
 static_assert(offsetof(UniformBufferObject, cullPreviousMvp) == 288);
-static_assert(sizeof(UniformBufferObject) == 352);
+static_assert(offsetof(UniformBufferObject, layerHeights) == 352);
+static_assert(offsetof(UniformBufferObject, layerDither) == 368);
+static_assert(sizeof(UniformBufferObject) == 384);
 
 struct ChunkComputeParams {
   uint32_t horizontalChunkCount; // new columns this remesh (ColumnList entries)
@@ -111,12 +119,14 @@ struct ChunkComputeParams {
   uint32_t zBase;
   uint32_t logBlock;    // world::kTreeLogBlock (tree placement: shaders/vegetation_shared.hlsl)
   uint32_t leavesBlock; // world::kTreeLeavesBlock
+  uint32_t overrideMask; // edited-voxel index capacity - 1; 0: none (lod_overrides.hpp)
 };
 static_assert(offsetof(ChunkComputeParams, layerBlocks) == 16);
 static_assert(offsetof(ChunkComputeParams, layerFillerBlocks) == 32);
 static_assert(offsetof(ChunkComputeParams, layerDeepBlocks) == 48);
 static_assert(offsetof(ChunkComputeParams, zBase) == 64);
 static_assert(offsetof(ChunkComputeParams, leavesBlock) == 72);
+static_assert(offsetof(ChunkComputeParams, overrideMask) == 76);
 
 // One entry per (block, face), indexed blockId * 6 + normalIndex. Matches BlockFace in slang.slang.
 struct GpuBlockFace {
@@ -180,7 +190,22 @@ public:
   void run() {
     initWindow();
     initVulkan();
+    // ENGINE_WORLD or a scripted test run opens that world directly; otherwise (or with ENGINE_MENU=1, testing) the
+    // world screen picks one.
+    const char *forceMenu = std::getenv("ENGINE_MENU");
+    if ((forceMenu == nullptr || forceMenu[0] != '1') &&
+        (std::getenv("ENGINE_WORLD") != nullptr || std::getenv("ENGINE_SPAWN") != nullptr ||
+         std::getenv("ENGINE_SCREENSHOT") != nullptr)) {
+      const char *name = std::getenv("ENGINE_WORLD");
+      startWorld(worldselect::Choice{.name = name != nullptr && name[0] != '\0' ? name : "world",
+                                     .create = environmentWorldInfo()});
+    } else {
+      worldMenu.emplace();
+    }
     mainLoop();
+    saveWorld();
+    pyramidBuilder.reset(); // its jobs read the store
+    worldStore.reset(); // writes and joins (cpuWorld drops its reference with it)
     cleanup();
   }
 
@@ -241,6 +266,7 @@ private:
   vk::raii::PipelineLayout taaPipelineLayout = nullptr;
   vk::raii::Pipeline taaPipeline = nullptr;
   vk::raii::DescriptorSetLayout chunkComputeDescriptorSetLayout = nullptr;
+  static constexpr uint32_t CHUNK_COMPUTE_BINDINGS = 22; // chunk_compute.slang [[vk::binding(0..21, 0)]]
   vk::raii::PipelineLayout chunkComputePipelineLayout = nullptr;
   vk::raii::Pipeline generateHeightsPipeline = nullptr;
   vk::raii::Pipeline retireWorkPipeline = nullptr;
@@ -360,6 +386,13 @@ private:
   gui::Font guiFont;
   gui::Context guiContext;
   gui::Batch guiBatch;
+  // Startup world screen (worldselect::Menu) until startWorld; then the world runs.
+  std::optional<worldselect::Menu> worldMenu;
+  bool worldStarted = false;
+  // Minecraft world type: the seed's noise tables (mcseed::Tables), chunk compute binding 21.
+  vk::raii::Buffer mcTablesBuffer = nullptr;
+  vk::raii::DeviceMemory mcTablesMemory = nullptr;
+  void *mcTablesMapped = nullptr;
   // Per frame in flight: host-visible instance buffer of gui::Quad (guiPipeline).
   static constexpr uint32_t GUI_MAX_QUADS = 16384;
   std::vector<vk::raii::Buffer> guiQuadBuffers;
@@ -588,6 +621,23 @@ private:
   std::vector<vk::raii::Buffer> chunkCoordinateBuffers;
   std::vector<vk::raii::DeviceMemory> chunkCoordinateBufferMemories;
   std::vector<void *> chunkCoordinateBuffersMapped;
+  // Edited voxels for the GPU LOD (lod_overrides.hpp): pyramids of edited chunk columns, their pages in one
+  // host-visible pool, and per frame in flight the hash index chunk_compute.slang probes.
+  static constexpr uint32_t OVERRIDE_POOL_WORDS = 16u << 20u; // 64 MiB
+  static constexpr uint32_t OVERRIDE_INDEX_ENTRIES = 1u << 16u;
+  std::unique_ptr<lod::EditedLod> editedLod;
+  std::unique_ptr<lod::PyramidBuilder> pyramidBuilder;
+  lod::PagePool overridePool{OVERRIDE_POOL_WORDS, OVERRIDE_INDEX_ENTRIES};
+  vk::raii::Buffer overridePageBuffer = nullptr;
+  vk::raii::DeviceMemory overridePageMemory = nullptr;
+  uint32_t *overridePageMapped = nullptr;
+  std::vector<vk::raii::Buffer> overrideIndexBuffers;
+  std::vector<vk::raii::DeviceMemory> overrideIndexMemories;
+  std::vector<lod::IndexEntry *> overrideIndexMapped;
+  std::array<uint64_t, MAX_FRAMES_IN_FLIGHT> overrideIndexVersion{};
+  std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> overrideIndexMask{};
+  uint64_t frameNumber = 0;
+  bool overridePoolFullWarned = false;
   // GPU-side work slot allocation (allocateWork / retireWork): bindings 5 and 12-15.
   vk::raii::Buffer chunkWorkBuffer = nullptr;
   vk::raii::DeviceMemory chunkWorkBufferMemory = nullptr;
@@ -718,10 +768,21 @@ private:
   std::vector<gui::CreativeItem> creativeCatalog; // registry blocks listed by the creative tabs
   gui::SavedHotbars savedHotbars{};
   bool cursorPinned = false; // ENGINE_CURSOR: ignore real mouse motion in screens
+  struct PendingFill {
+    cpuworld::BlockXYZ min{};
+    cpuworld::BlockXYZ max{};
+    uint16_t id = cpuworld::kAir;
+  };
+  std::vector<PendingFill> pendingFills; // ENGINE_FILL_BOX
   // Dropped items: 20 Hz physics on a small worker pool (the terrain workers stay busy generating).
   ItemEntityWorld items;
   std::unique_ptr<JobPool> itemPool = std::make_unique<JobPool>(2);
   double itemTickAccumulator = 0.0;
+  // Named world save (ENGINE_WORLD, default "world"): edited columns, items, player and inventory.
+  std::shared_ptr<save::WorldStore> worldStore;
+  static constexpr double AUTOSAVE_SECONDS = 60.0;
+  double autosaveTimer = 0.0;
+  std::vector<std::array<int32_t, 2>> savedItemColumns; // loaded columns whose items the last autosave stored
   // Picked-up / merged items flying to the player or their new stack (vanilla ItemPickupParticle: 3 ticks).
   struct ItemFlightAnimation {
     ItemEntityWorld::Flight flight;
@@ -830,6 +891,9 @@ private:
   /** GLFW mouse callback: queues a block break (left) or place (right) for the next frame. */
   static void mouseButtonCallback(GLFWwindow *window, int button, int action, int mods) {
     auto app = reinterpret_cast<VulkanEngine *>(glfwGetWindowUserPointer(window));
+    if (!app->worldStarted) {
+      return; // world screen: keyboard only
+    }
     if (app->screen) {
       const int screenButton = button == GLFW_MOUSE_BUTTON_LEFT    ? 0
                                : button == GLFW_MOUSE_BUTTON_RIGHT ? 1
@@ -873,6 +937,9 @@ private:
    */
   static void scrollCallback(GLFWwindow *window, double /*xOffset*/, double yOffset) {
     auto app = reinterpret_cast<VulkanEngine *>(glfwGetWindowUserPointer(window));
+    if (!app->worldStarted) {
+      return; // world screen: keyboard only
+    }
     if (app->screen) {
       app->screen->scroll(yOffset);
       return;
@@ -966,6 +1033,9 @@ private:
   /** GLFW cursor callback: hover and drags in the inventory screen. */
   static void cursorPosCallback(GLFWwindow *window, double x, double y) {
     auto app = reinterpret_cast<VulkanEngine *>(glfwGetWindowUserPointer(window));
+    if (!app->worldStarted) {
+      return; // world screen: keyboard only
+    }
     if (app->screen && !app->cursorPinned) {
       const glm::dvec2 gui = app->cursorToGui(x, y);
       app->screen->mouseMove(gui.x, gui.y);
@@ -975,6 +1045,12 @@ private:
   /** GLFW text callback: creative search. */
   static void charCallback(GLFWwindow *window, unsigned codepoint) {
     auto app = reinterpret_cast<VulkanEngine *>(glfwGetWindowUserPointer(window));
+    if (!app->worldStarted) {
+      if (app->worldMenu) {
+        app->worldMenu->character(codepoint);
+      }
+      return;
+    }
     if (app->screen) {
       app->screen->character(codepoint);
     }
@@ -1036,6 +1112,12 @@ private:
   /** GLFW key callback: F3 combos, the camera and player, then hotbar slots (1-9) and debug toggles. */
   static void keyCallback(GLFWwindow *window, int key, int /*scancode*/, int action, int mods) {
     auto app = reinterpret_cast<VulkanEngine *>(glfwGetWindowUserPointer(window));
+    if (!app->worldStarted) {
+      if (app->worldMenu && (action == GLFW_PRESS || action == GLFW_REPEAT)) {
+        app->worldMenu->key(key);
+      }
+      return;
+    }
     if (app->handleDebugCombo(key, action)) {
       return;
     }
@@ -1128,7 +1210,7 @@ private:
     createGraphicsPipeline();
     createTaaPipeline();
     createOverlayPipeline();
-    createChunkComputePipeline();
+    createChunkComputeLayout();
     createCommandPool();
     createDepthResources();
     createTextureImages();
@@ -1139,7 +1221,6 @@ private:
     createUniformBuffers();
     createChunkBuffers();
     createCpuChunkBuffers();
-    createCpuWorld();
     createDescriptorPool();
     createDescriptorSets();
     createTaaDescriptorSets();
@@ -1147,8 +1228,61 @@ private:
     createCommandBuffers();
     createSyncObjects();
     createTimestampQueryPool();
+    applyStartupEnvironment();
+    // The world (its generator, chunk compute pipelines, CPU world) starts in startWorld, after the world screen.
+  }
+
+  /**
+   * level.dat for a world created by a scripted run: ENGINE_WORLD_TYPE=default|minecraft (default: default) and
+   * ENGINE_SEED (number or text; default: random). Ignored for worlds that exist.
+   */
+  static std::optional<save::WorldInfo> environmentWorldInfo() {
+    save::WorldInfo info;
+    if (const char *env = std::getenv("ENGINE_WORLD_TYPE"); env != nullptr) {
+      if (const auto type = worldgen::typeFromName(env)) {
+        info.type = static_cast<uint8_t>(*type);
+      } else {
+        std::cerr << "Unknown ENGINE_WORLD_TYPE " << env << ", using default\n";
+      }
+    }
+    const char *seed = std::getenv("ENGINE_SEED");
+    info.seed = seed != nullptr && seed[0] != '\0' ? mcseed::seedFromText(seed) : worldselect::randomSeed();
+    return info;
+  }
+
+  /**
+   * Open (or create) a world and start everything that depends on it: its generator and seed, the chunk compute
+   * pipelines of its type, the CPU world and the player, then the testing environment.
+   */
+  void startWorld(const worldselect::Choice &choice) {
+    const std::filesystem::path directory = save::worldDirectory(choice.name);
+    std::optional<save::WorldInfo> info = save::readWorldInfo(directory);
+    if (!info) {
+      // A world from before level.dat is Default; a new one takes the requested type and seed.
+      std::error_code error;
+      const bool exists = std::filesystem::exists(directory, error);
+      info = exists || !choice.create ? save::WorldInfo{} : *choice.create;
+      save::writeWorldInfo(directory, *info);
+    }
+    const auto type = static_cast<worldgen::WorldType>(info->type) == worldgen::WorldType::Minecraft
+                          ? worldgen::WorldType::Minecraft
+                          : worldgen::WorldType::Default;
+    worldgen::setActive(type, info->seed);
+    std::clog << "World type: " << worldgen::typeName(type) << ", seed " << info->seed << '\n';
+    if (type == worldgen::WorldType::Minecraft) {
+      const mcseed::Tables &tables = worldgen::activeMcTables();
+      std::memcpy(mcTablesMapped, tables.perm.data(), sizeof(tables.perm));
+      std::memcpy(static_cast<uint8_t *>(mcTablesMapped) + sizeof(tables.perm), tables.offsets.data(),
+                  sizeof(tables.offsets));
+    }
+    createChunkComputePipelines(type);
+    createCpuWorld(choice.name);
+    applyTestEnvironment();
     applyDebugEnvironment();
     savePipelineCache(); // every pipeline exists now; saved again on exit
+    worldMenu.reset();
+    worldStarted = true;
+    glfwSetWindowTitle(window, ("Vulkan - " + choice.name).c_str());
   }
 #pragma endregion
 
@@ -1174,6 +1308,11 @@ private:
       }
       glfwPollEvents();
       markCpuStage(CPU_POLL);
+      if (worldMenu && worldMenu->choice()) {
+        const worldselect::Choice choice = *worldMenu->choice();
+        device.waitIdle();
+        startWorld(choice);
+      }
       drawFrame();
       ++fpsWindowFrames;
       const auto fpsNow = std::chrono::steady_clock::now();
@@ -2372,6 +2511,9 @@ private:
   void recordGui(vk::raii::CommandBuffer &commandBuffer) {
     guiBatch.begin(static_cast<int>(swapChainExtent.width), static_cast<int>(swapChainExtent.height),
                    gui::guiScale(static_cast<int>(swapChainExtent.height)));
+    if (worldMenu) {
+      worldMenu->draw(guiBatch, guiContext);
+    } else {
     // Minecraft's HUD per game mode: spectator shows none of it, creative only the hotbar, survival and adventure
     // add health, hunger and XP.
     if (player.gameMode() != Player::GameMode::Spectator) {
@@ -2397,6 +2539,7 @@ private:
     if (screen) {
       screen->layout(guiBatch.width(), guiBatch.height());
       screen->draw(guiBatch, guiContext);
+    }
     }
     const auto &quads = guiBatch.quads();
     const auto quadCount = static_cast<uint32_t>(std::min<size_t>(quads.size(), GUI_MAX_QUADS));
@@ -2590,9 +2733,9 @@ private:
     hzbValid = true;
   }
 
-  /** Create the chunk compute set layout (19 storage buffers), pipeline layout and every chunk_compute.slang pipeline. */
-  void createChunkComputePipeline() {
-    std::array<vk::DescriptorSetLayoutBinding, 19> bindings{};
+  /** Create the chunk compute set layout (22 storage buffers), its pipeline layout and the Hi-Z pipelines. */
+  void createChunkComputeLayout() {
+    std::array<vk::DescriptorSetLayoutBinding, CHUNK_COMPUTE_BINDINGS> bindings{};
     for (uint32_t binding = 0; binding < bindings.size(); ++binding) {
       bindings[binding] = {.binding = binding,
                            .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -2611,8 +2754,16 @@ private:
                                                                       .pSetLayouts = &computeSetLayout,
                                                                       .pushConstantRangeCount = 1,
                                                                       .pPushConstantRanges = &pushConstantRange});
+    createHzbPipelines();
+  }
 
-    vk::raii::ShaderModule shaderModule = createShaderModule(readFile("shaders/chunk_compute.spv"));
+  /**
+   * Create every chunk compute pipeline from the world type's build of chunk_compute.slang: chunk_compute.spv
+   * (Default) or chunk_compute_mc.spv (Minecraft).
+   */
+  void createChunkComputePipelines(worldgen::WorldType type) {
+    vk::raii::ShaderModule shaderModule = createShaderModule(readFile(
+        type == worldgen::WorldType::Minecraft ? "shaders/chunk_compute_mc.spv" : "shaders/chunk_compute.spv"));
     auto createComputePipeline = [&](const char *entryPoint) {
       vk::PipelineShaderStageCreateInfo stage{
           .stage = vk::ShaderStageFlagBits::eCompute, .module = shaderModule, .pName = entryPoint};
@@ -2632,7 +2783,6 @@ private:
     resetNewWorkPipeline = createComputePipeline("resetNewWork");
     compactQuadsPipeline = createComputePipeline("compactQuads");
     copyCompactedQuadsPipeline = createComputePipeline("copyCompactedQuads");
-    createHzbPipelines();
   }
 #pragma endregion
 #pragma endregion
@@ -3164,6 +3314,17 @@ private:
    * and the per-frame host-visible lists and readbacks.
    */
   void createChunkBuffers() {
+    {
+      // The Minecraft world type's seed tables (filled by startWorld); a Default world leaves it unread.
+      const vk::DeviceSize tablesBytes = sizeof(mcseed::Tables::perm) + sizeof(mcseed::Tables::offsets);
+      auto [buffer, memory] =
+          createBuffer(tablesBytes, vk::BufferUsageFlagBits::eStorageBuffer,
+                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+      mcTablesBuffer = std::move(buffer);
+      mcTablesMemory = std::move(memory);
+      mcTablesMapped = mcTablesMemory.mapMemory(0, tablesBytes);
+      std::memset(mcTablesMapped, 0, tablesBytes);
+    }
     const vk::DeviceSize bufferSize = sizeof(uint64_t) * MAX_QUAD_COUNT;
     auto [quadBufferValue, quadBufferMemoryValue] =
         createBuffer(bufferSize, vk::BufferUsageFlagBits::eStorageBuffer, vk::MemoryPropertyFlagBits::eDeviceLocal);
@@ -3271,6 +3432,23 @@ private:
         createBuffer(2u * sizeof(int32_t) * MAX_HORIZONTAL_CHUNK_COUNT * HEIGHT_GROUPS_PER_COLUMN, gpuOnly,
                      vk::MemoryPropertyFlagBits::eDeviceLocal);
 
+    {
+      const vk::DeviceSize pageBytes = sizeof(uint32_t) * OVERRIDE_POOL_WORDS;
+      std::tie(overridePageBuffer, overridePageMemory) =
+          createBuffer(pageBytes, vk::BufferUsageFlagBits::eStorageBuffer,
+                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+      overridePageMapped = static_cast<uint32_t *>(overridePageMemory.mapMemory(0, pageBytes));
+      for (size_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+        const vk::DeviceSize indexBytes = sizeof(lod::IndexEntry) * OVERRIDE_INDEX_ENTRIES;
+        auto [indexBuffer, indexMemory] =
+            createBuffer(indexBytes, vk::BufferUsageFlagBits::eStorageBuffer,
+                         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        overrideIndexBuffers.emplace_back(std::move(indexBuffer));
+        overrideIndexMemories.emplace_back(std::move(indexMemory));
+        overrideIndexMapped.push_back(static_cast<lod::IndexEntry *>(overrideIndexMemories.back().mapMemory(0, indexBytes)));
+        std::memset(overrideIndexMapped.back(), 0, static_cast<size_t>(indexBytes));
+      }
+    }
     for (size_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
       auto [coordinateBuffer, coordinateBufferMemory] =
           createBuffer(coordinateBufferSize, vk::BufferUsageFlagBits::eStorageBuffer,
@@ -3654,6 +3832,11 @@ private:
    * inventory when the player has died since the last call.
    */
   void updateItems(float frameDeltaSeconds) {
+    autosaveTimer += frameDeltaSeconds;
+    if (autosaveTimer >= AUTOSAVE_SECONDS) {
+      autosaveTimer = 0.0;
+      saveWorld();
+    }
     for (ItemFlightAnimation &animation : itemFlights) {
       animation.seconds += frameDeltaSeconds;
     }
@@ -3722,8 +3905,100 @@ private:
     return speed / block->hardness / (block->requiresTool ? 100.0f : 30.0f);
   }
 
+  // world.dat payload version (inside save::kFormatVersion's envelope).
+  static constexpr uint32_t WORLD_DATA_VERSION = 1;
+
+  /** Player, look, inventory and saved hotbars as world.dat's payload. */
+  std::vector<uint8_t> encodeWorldData() const {
+    save::Writer out;
+    out.put(WORLD_DATA_VERSION);
+    out.put(player.feetPosition());
+    out.put(player.spawnPosition());
+    out.put(camera.yaw());
+    out.put(camera.pitch());
+    out.put(static_cast<uint8_t>(player.gameMode()));
+    out.put(player.health());
+    out.put(static_cast<int32_t>(inventory.selected));
+    for (const ItemStack &stack : inventory.items) {
+      out.put(stack);
+    }
+    for (const auto &row : savedHotbars) {
+      for (const ItemStack &stack : row) {
+        out.put(stack);
+      }
+    }
+    return std::move(out.bytes);
+  }
+
+  /** Restore world.dat's player and inventory, if the world has one. @return whether it did. */
+  bool restoreWorldData() {
+    const auto bytes = worldStore->loadWorldData();
+    if (!bytes) {
+      return false;
+    }
+    save::Reader in{.data = bytes->data(), .size = bytes->size()};
+    if (in.get<uint32_t>() != WORLD_DATA_VERSION) {
+      return false;
+    }
+    const auto feet = in.get<glm::dvec3>();
+    const auto spawn = in.get<glm::dvec3>();
+    const auto yaw = in.get<float>();
+    const auto pitch = in.get<float>();
+    const auto mode = in.get<uint8_t>();
+    const auto health = in.get<float>();
+    const auto selected = in.get<int32_t>();
+    inv::Inventory restored;
+    for (ItemStack &stack : restored.items) {
+      stack = in.get<ItemStack>();
+    }
+    gui::SavedHotbars hotbars{};
+    for (auto &row : hotbars) {
+      for (ItemStack &stack : row) {
+        stack = in.get<ItemStack>();
+      }
+    }
+    if (!in.ok || mode >= Player::kGameModeCount) {
+      std::cerr << "ignoring unreadable world.dat\n";
+      return false;
+    }
+    restored.selected = std::clamp(selected, 0, inv::kHotbarSlots - 1);
+    inventory = restored;
+    savedHotbars = hotbars;
+    player.restore(feet, spawn, health, static_cast<Player::GameMode>(mode));
+    camera.restoreLook(yaw, pitch);
+    return true;
+  }
+
+  /**
+   * Store everything that changed: loaded edited columns, items in loaded columns (items in unloaded columns are
+   * moved into the store), player and inventory; the writer thread puts it on disk.
+   */
+  void saveWorld() {
+    if (worldStore == nullptr || cpuWorld == nullptr) {
+      return;
+    }
+    cpuWorld->saveLoaded();
+    std::vector<std::array<int32_t, 2>> stored;
+    for (const auto &[cx, cz] : items.occupiedColumns(CHUNK_SIZE)) {
+      const bool loaded = cpuWorld->columnLoaded(cx, cz);
+      worldStore->storeItems(cx, cz, items.saveColumn(cx, cz, CHUNK_SIZE, !loaded));
+      if (loaded) {
+        stored.push_back({cx, cz});
+      }
+    }
+    // Loaded columns whose items were all picked up since the last save: clear their stored items.
+    for (const auto &column : savedItemColumns) {
+      if (std::ranges::find(stored, column) == stored.end() && cpuWorld->columnLoaded(column[0], column[1])) {
+        worldStore->storeItems(column[0], column[1], {});
+      }
+    }
+    savedItemColumns = std::move(stored);
+    worldStore->storeWorldData(encodeWorldData());
+    worldStore->flush();
+  }
+
   /** Create the CPU world with the registry's terrain block IDs and spawn the player (ENGINE_SPAWN overrides the spot). */
-  void createCpuWorld() {
+  void createCpuWorld(const std::string &worldName) {
     cpuworld::TerrainBlockIds blockIds;
     for (size_t layer = 0; layer < blockIds.top.size(); ++layer) {
       blockIds.top[layer] = static_cast<uint16_t>(terrainLayerBlocks[layer]);
@@ -3735,6 +4010,23 @@ private:
     blockIds.leaves = static_cast<uint16_t>(treeLeavesBlock);
     oceanBlockId = blockIds.ocean;
     cpuWorld = std::make_unique<cpuworld::CpuWorld>(blockIds);
+    worldStore = std::make_shared<save::WorldStore>(save::worldDirectory(worldName));
+    cpuWorld->setStore(worldStore);
+    editedLod = std::make_unique<lod::EditedLod>(blockIds);
+    pyramidBuilder = std::make_unique<lod::PyramidBuilder>(
+        blockIds, [store = worldStore, blockIds](int32_t cx, int32_t cz) -> std::shared_ptr<const cpuworld::Column> {
+          const std::optional<save::SavedColumn> saved = store->loadColumn(cx, cz);
+          return saved ? cpuworld::generateSavedColumn(cx, cz, blockIds, *saved) : nullptr;
+        });
+    cpuWorld->setUnloadHook([this](std::shared_ptr<const cpuworld::Column> column) { pyramidBuilder->submit(std::move(column)); });
+    // Every saved edit shows in the distant terrain from the start.
+    for (const auto &[cx, cz] : worldStore->savedColumns()) {
+      pyramidBuilder->submitSaved(cx, cz);
+    }
+    std::clog << "World: " << worldStore->directory().string() << '\n';
+    if (std::getenv("ENGINE_SPAWN") == nullptr && restoreWorldData()) {
+      return;
+    }
     // ENGINE_SPAWN="x,z[,above]" spawns over world block (x, z), `above` blocks over the ground (testing).
     int32_t spawnX = 0;
     int32_t spawnZ = 0;
@@ -3806,6 +4098,14 @@ private:
     }
     cpuWorld->update(desiredCenter, pinned);
     for (auto &event : cpuWorld->takeMeshEvents()) {
+      // Dropped items live with their column: saved and removed when it unloads, back when it loads.
+      if (worldStore != nullptr && !event.partial) {
+        if (event.removed) {
+          worldStore->storeItems(event.cx, event.cz, items.saveColumn(event.cx, event.cz, CHUNK_SIZE, true));
+        } else {
+          items.loadSaved(worldStore->takeItems(event.cx, event.cz));
+        }
+      }
       cpuPendingEvents.push_back(std::move(event));
     }
 
@@ -4120,7 +4420,7 @@ private:
   /** Create the shared descriptor pool for the scene, TAA and chunk compute sets (update-after-bind for the textures). */
   void createDescriptorPool() {
     std::array<vk::DescriptorPoolSize, 4> poolSize{
-        {{.type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 48u * MAX_FRAMES_IN_FLIGHT},
+        {{.type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 53u * MAX_FRAMES_IN_FLIGHT},
          {.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = 2u * MAX_FRAMES_IN_FLIGHT},
          {.type = vk::DescriptorType::eSampledImage,
           // Per scene set: the textures, Hi-Z and the opaque depth; then the TAA sets' three images.
@@ -4259,7 +4559,7 @@ private:
 
     const vk::DeviceSize coordinateBufferSize = sizeof(world::ChunkLod) * MAX_HORIZONTAL_CHUNK_COUNT;
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
-      std::array<vk::DescriptorBufferInfo, 19> bufferInfos{{
+      std::array<vk::DescriptorBufferInfo, CHUNK_COMPUTE_BINDINGS> bufferInfos{{
           // 34 = HEIGHT_STRIDE (CHUNK_SIZE + 2) in createChunkBuffers.
           {.buffer = chunkHeightBuffer, .offset = 0, .range = sizeof(int32_t) * MAX_HORIZONTAL_CHUNK_COUNT * 34u * 34u},
           {.buffer = chunkCoordinateBuffers[i], .offset = 0, .range = coordinateBufferSize},
@@ -4280,8 +4580,11 @@ private:
           {.buffer = slotOwnerBuffer, .offset = 0, .range = vk::WholeSize},
           {.buffer = relocationScratchBuffer, .offset = 0, .range = vk::WholeSize},
           {.buffer = waterClusterBuffer, .offset = 0, .range = vk::WholeSize},
+          {.buffer = overrideIndexBuffers[i], .offset = 0, .range = vk::WholeSize},
+          {.buffer = overridePageBuffer, .offset = 0, .range = vk::WholeSize},
+          {.buffer = mcTablesBuffer, .offset = 0, .range = vk::WholeSize}, // chunk_compute_mc.slang McTables
       }};
-      std::array<vk::WriteDescriptorSet, 19> writes{};
+      std::array<vk::WriteDescriptorSet, CHUNK_COMPUTE_BINDINGS> writes{};
       for (uint32_t binding = 0; binding < writes.size(); ++binding) {
         writes[binding] = {.dstSet = chunkComputeDescriptorSets[i],
                            .dstBinding = binding,
@@ -4938,7 +5241,8 @@ private:
         .layerDeepBlocks = terrainLayerDeepBlocks,
         .zBase = 0u,
         .logBlock = treeLogBlock,
-        .leavesBlock = treeLeavesBlock};
+        .leavesBlock = treeLeavesBlock,
+        .overrideMask = overrideIndexMask[frameIndex]};
     commandBuffer.pushConstants(*chunkComputePipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(computeParams), &computeParams);
     // One item per Z group, split into batches under the device's Z group limit, each pushing its first item as zBase.
     // Ends with zBase back at 0.
@@ -5139,6 +5443,46 @@ private:
 
 #pragma region Uniform Update
   /**
+   * After a slot-table update: free the edited-voxel pages of retired tiles, build and upload those of new tiles that
+   * hold edited chunk columns, and write this frame's index.
+   */
+  void updateOverridePages(uint32_t currentImage) {
+    if (remeshPlan.fullRebuild) {
+      for (uint32_t slot = 0; slot < chunkSlots.columnSlotCount(); ++slot) {
+        overridePool.release(slot, frameNumber);
+      }
+    }
+    for (const uint32_t slot : remeshPlan.retiredColumns) {
+      overridePool.release(slot, frameNumber);
+    }
+    if (!editedLod->empty()) {
+      for (const uint32_t slot : remeshPlan.newColumns) {
+        const world::ChunkLod &tile = chunkSlots.slotCoords()[slot];
+        std::vector<lod::Page> pages = editedLod->tilePages(tile.lod, tile.x, tile.z);
+        if (pages.empty()) {
+          continue;
+        }
+        std::vector<lod::Page> heights = editedLod->tileHeightPages(tile.lod, tile.x, tile.z);
+        pages.insert(pages.end(), std::make_move_iterator(heights.begin()), std::make_move_iterator(heights.end()));
+        if (!overridePool.assign(slot, pages, frameNumber) && !overridePoolFullWarned) {
+          overridePoolFullWarned = true;
+          std::cerr << "edited-voxel page pool full: some distant edits are not drawn\n";
+        }
+      }
+    }
+    for (auto &[offset, words] : overridePool.takeUploads()) {
+      std::memcpy(overridePageMapped + offset, words.data(), words.size() * sizeof(uint32_t));
+    }
+    const std::vector<lod::IndexEntry> &index = overridePool.index();
+    if (overrideIndexVersion[currentImage] != overridePool.indexVersion()) {
+      overrideIndexVersion[currentImage] = overridePool.indexVersion();
+      std::memcpy(overrideIndexMapped[currentImage], index.data(),
+                  std::min<size_t>(index.size(), OVERRIDE_INDEX_ENTRIES) * sizeof(lod::IndexEntry));
+    }
+    overrideIndexMask[currentImage] = overridePool.indexMask();
+  }
+
+  /**
    * Per-frame CPU update: camera, player, block interaction, LOD distances, clipmap and CPU world, the remesh plan,
    * and this frame's uniform buffer (jittered reverse-Z projection, cull matrices, fog and Hi-Z parameters).
    *
@@ -5156,6 +5500,17 @@ private:
     player.update(window, deltaTime, camera, *cpuWorld);
     const glm::vec3 eye = player.eyePosition();
     const glm::mat4 view = camera.view(eye);
+    std::erase_if(pendingFills, [&](const PendingFill &fill) {
+      for (int32_t cz = cpuworld::floorDiv(fill.min[2], CHUNK_SIZE); cz <= cpuworld::floorDiv(fill.max[2], CHUNK_SIZE); ++cz) {
+        for (int32_t cx = cpuworld::floorDiv(fill.min[0], CHUNK_SIZE); cx <= cpuworld::floorDiv(fill.max[0], CHUNK_SIZE); ++cx) {
+          if (!cpuWorld->columnLoaded(cx, cz)) {
+            return false;
+          }
+        }
+      }
+      std::clog << "Filled " << cpuWorld->fillBox(fill.min, fill.max, fill.id) << " cells\n";
+      return true;
+    });
     updateBlockInteraction(eye, deltaTime); // before updateCpuWorld, which uploads the remeshed chunks this frame
     updateItems(deltaTime);
     lastFrameDeltaSeconds = deltaTime;
@@ -5207,9 +5562,24 @@ private:
     }
     updateVisibleClipmap(frozenLodView ? *frozenLodView : clipmapView);
     updateCpuWorld(frozenLodView ? frozenLodEye : eye, currentImage);
+    for (const auto &pyramid : pyramidBuilder->take()) {
+      editedLod->set(pyramid);
+      chunkBuffersDirty = true; // tiles reading it get a new epoch and regenerate
+    }
+    overridePool.collect(frameNumber > MAX_FRAMES_IN_FLIGHT ? frameNumber - MAX_FRAMES_IN_FLIGHT - 1u : 0u);
     if (chunkBuffersDirty) {
-      remeshPlan = chunkSlots.update(visibleChunkSet, visibleChunkNeighborLods, forceFullRebuild);
+      // Tiles reading edited voxels (their own or across a border) carry an epoch, so edits regenerate exactly them.
+      std::vector<uint64_t> epochs;
+      if (!editedLod->empty()) {
+        epochs.reserve(visibleChunkSet.size());
+        for (const world::ChunkLod &tile : visibleChunkSet) {
+          epochs.push_back(editedLod->epoch(tile.x - 1, tile.z - 1, tile.x + tile.scale + 1, tile.z + tile.scale + 1));
+        }
+      }
+      remeshPlan = chunkSlots.update(visibleChunkSet, visibleChunkNeighborLods, forceFullRebuild,
+                                     editedLod->empty() ? nullptr : &epochs);
       forceFullRebuild = false;
+      updateOverridePages(currentImage);
       // Slot-indexed column data is rewritten whole: this frame's copy is the one the remesh reads.
       std::memcpy(chunkCoordinateBuffersMapped[currentImage], chunkSlots.slotCoords().data(),
                   chunkSlots.columnSlotCount() * sizeof(world::ChunkLod));
@@ -5241,6 +5611,10 @@ private:
     ubo.contourMode = contourEnabled ? 1u : 0u;
     // far_tint fades in over [LOD 2, LOD 4) distance, so LOD 3 trees sit mid-fade and no LOD seam shows a step.
     ubo.farTintStart = std::sqrt(lodDistanceSquared[2]);
+    const worldgen::Layers &layers = worldgen::activeLayers();
+    ubo.layerHeights = glm::vec4(static_cast<float>(layers.heights[0]), static_cast<float>(layers.heights[1]),
+                                 static_cast<float>(layers.heights[2]), 0.0f);
+    ubo.layerDither = glm::vec4(layers.dither[0], layers.dither[1], layers.dither[2], 0.0f);
     ubo.nearPlane = nearPlane;
     ubo.farPlane = farPlane;
     // w: seconds for texture animation and fake waves, wrapped so a float keeps millisecond precision.
@@ -5286,6 +5660,11 @@ private:
    * record, submit and present; recreates the swapchain when it is out of date or resized.
    */
   void drawFrame() {
+    if (!worldStarted) {
+      drawMenuFrame();
+      return;
+    }
+    ++frameNumber;
     // inFlightFences, presentCompleteSemaphores and commandBuffers are indexed by frameIndex; renderFinishedSemaphores
     // by imageIndex.
     vk::Result result;
@@ -5389,6 +5768,81 @@ private:
     } else {
       // Any error code already threw.
       assert(result == vk::Result::eSuccess);
+    }
+    frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
+  }
+
+  /** The world screen's frame: clear the swapchain image and draw the menu text (no world exists yet). */
+  void drawMenuFrame() {
+    if (device.waitForFences(*inFlightFences[frameIndex], vk::True, UINT64_MAX) != vk::Result::eSuccess) {
+      throw std::runtime_error("failed to wait for fence!");
+    }
+    auto [acquireResult, imageIndex] =
+        swapChain.acquireNextImage(UINT64_MAX, *presentCompleteSemaphores[frameIndex], nullptr);
+    if (acquireResult == vk::Result::eErrorOutOfDateKHR) {
+      recreateSwapChain();
+      return;
+    }
+    device.resetFences(*inFlightFences[frameIndex]);
+    auto &commandBuffer = commandBuffers[frameIndex];
+    commandBuffer.reset();
+    commandBuffer.begin({});
+    transition_image_layout(swapChainImages[imageIndex], vk::ImageLayout::eUndefined,
+                            vk::ImageLayout::eColorAttachmentOptimal, {}, vk::AccessFlagBits2::eColorAttachmentWrite,
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput, vk::ImageAspectFlagBits::eColor);
+    const vk::RenderingAttachmentInfo attachment{.imageView = swapChainImageViews[imageIndex],
+                                                 .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                                 .loadOp = vk::AttachmentLoadOp::eClear,
+                                                 .storeOp = vk::AttachmentStoreOp::eStore,
+                                                 .clearValue = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 1.0f)};
+    commandBuffer.beginRendering(vk::RenderingInfo{.renderArea = {.offset = {0, 0}, .extent = swapChainExtent},
+                                                   .layerCount = 1,
+                                                   .colorAttachmentCount = 1,
+                                                   .pColorAttachments = &attachment});
+    commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, static_cast<float>(swapChainExtent.width),
+                                              static_cast<float>(swapChainExtent.height), 0.0f, 1.0f));
+    commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(0, 0), swapChainExtent));
+    recordGui(commandBuffer);
+    commandBuffer.endRendering();
+    // ENGINE_SCREENSHOT (with ENGINE_MENU=1): as drawFrame.
+    screenshotCaptureThisFrame = !screenshotPath.empty() && glfwGetTime() >= screenshotSeconds;
+    if (screenshotCaptureThisFrame) {
+      recordScreenshotCopy(commandBuffer, imageIndex);
+    }
+    transition_image_layout(
+        swapChainImages[imageIndex],
+        screenshotCaptureThisFrame ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eColorAttachmentOptimal,
+        vk::ImageLayout::ePresentSrcKHR,
+        screenshotCaptureThisFrame ? vk::AccessFlags2{} : vk::AccessFlags2{vk::AccessFlagBits2::eColorAttachmentWrite},
+        {},
+        screenshotCaptureThisFrame ? vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eTransfer}
+                                   : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eColorAttachmentOutput},
+        vk::PipelineStageFlagBits2::eBottomOfPipe, vk::ImageAspectFlagBits::eColor);
+    commandBuffer.end();
+
+    vk::PipelineStageFlags waitStage(vk::PipelineStageFlagBits::eColorAttachmentOutput);
+    queue.submit(vk::SubmitInfo{.waitSemaphoreCount = 1,
+                                .pWaitSemaphores = &*presentCompleteSemaphores[frameIndex],
+                                .pWaitDstStageMask = &waitStage,
+                                .commandBufferCount = 1,
+                                .pCommandBuffers = &*commandBuffer,
+                                .signalSemaphoreCount = 1,
+                                .pSignalSemaphores = &*renderFinishedSemaphores[imageIndex]},
+                 *inFlightFences[frameIndex]);
+    if (screenshotCaptureThisFrame) {
+      writeScreenshot();
+    }
+    const vk::Result presentResult =
+        queue.presentKHR(vk::PresentInfoKHR{.waitSemaphoreCount = 1,
+                                            .pWaitSemaphores = &*renderFinishedSemaphores[imageIndex],
+                                            .swapchainCount = 1,
+                                            .pSwapchains = &*swapChain,
+                                            .pImageIndices = &imageIndex});
+    if (presentResult == vk::Result::eSuboptimalKHR || presentResult == vk::Result::eErrorOutOfDateKHR ||
+        framebufferResized) {
+      framebufferResized = false;
+      recreateSwapChain();
     }
     frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
   }
@@ -5502,6 +5956,10 @@ private:
     timestampQueryPool = vk::raii::QueryPool(
         device, vk::QueryPoolCreateInfo{.queryType = vk::QueryType::eTimestamp,
                                         .queryCount = GPU_TIMESTAMP_COUNT * MAX_FRAMES_IN_FLIGHT});
+  }
+
+  /** Testing environment that needs no world (ENGINE_SCREENSHOT); read at startup. */
+  void applyStartupEnvironment() {
     // ENGINE_SCREENSHOT=path[,seconds] saves the presented image as a PNG once `seconds` (default 8) have passed,
     // then quits (testing without desktop captures).
     if (const char *env = std::getenv("ENGINE_SCREENSHOT"); env != nullptr && env[0] != '\0') {
@@ -5512,6 +5970,10 @@ private:
         screenshotSeconds = std::atof(env + comma + 1);
       }
     }
+  }
+
+  /** Testing environment for the started world (game mode, inventory, drops, fills, screens, GPU timing). */
+  void applyTestEnvironment() {
     // ENGINE_GAMEMODE=creative|survival|adventure|spectator; ENGINE_SWITCHER=1 shows the F3+F4 switcher (testing).
     if (const char *env = std::getenv("ENGINE_GAMEMODE"); env != nullptr) {
       static constexpr std::array<std::string_view, Player::kGameModeCount> names{"creative", "survival", "adventure",
@@ -5547,6 +6009,23 @@ private:
         items.spawn(spot + glm::dvec3(0.0, 2.0, 0.0), glm::dvec3(0.0, 2.0, 0.0), randomSpin(static_cast<uint32_t>(i + 1)),
                     itemDensity(block), ItemStack{.block = block, .count = static_cast<uint16_t>(1 + (i * 13) % 64)},
                     ItemEntityWorld::kThrowPickupDelay, static_cast<uint32_t>(i + 1));
+      }
+    }
+    // ENGINE_FILL_BOX="x0,y0,z0,x1,y1,z1,block[;...]" fills boxes (block name, or "air") once their columns load (testing
+    // saves and distant edits).
+    if (const char *env = std::getenv("ENGINE_FILL_BOX"); env != nullptr) {
+      std::string_view rest = env;
+      while (!rest.empty()) {
+        const size_t end = rest.find(';');
+        const std::string spec(rest.substr(0, end));
+        rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
+        PendingFill fill;
+        char name[64] = {};
+        if (std::sscanf(spec.c_str(), "%d,%d,%d,%d,%d,%d,%63s", &fill.min[0], &fill.min[1], &fill.min[2], &fill.max[0],
+                        &fill.max[1], &fill.max[2], name) == 7) {
+          fill.id = std::string_view(name) == "air" ? cpuworld::kAir : static_cast<uint16_t>(blockRegistry.idOf(name));
+          pendingFills.push_back(fill);
+        }
       }
     }
     // ENGINE_SCREEN=inventory[:tab] opens the inventory screen (creative tab index 0-13); ENGINE_CURSOR=x,y pins the

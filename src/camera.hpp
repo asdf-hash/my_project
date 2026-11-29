@@ -36,6 +36,14 @@ public:
   const glm::vec3 &front() const { return cameraFront; }
   /** Yaw in degrees; -90 looks toward -z. */
   float yaw() const { return cameraYaw; }
+  /** Pitch in degrees. */
+  float pitch() const { return cameraPitch; }
+  /** Set the look direction (restoring a save); mouse look continues from it. */
+  void restoreLook(float yaw, float pitch) {
+    cameraYaw = yaw;
+    cameraPitch = pitch;
+    updateFront();
+  }
   /** Whether the cursor is captured for mouse look. */
   bool cursorCaptured() const { return captured; }
 

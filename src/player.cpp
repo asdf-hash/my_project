@@ -70,6 +70,17 @@ void Player::spawn(const glm::dvec3 &feet) {
   frozen = true;
 }
 
+void Player::restore(const glm::dvec3 &feet, const glm::dvec3 &spawn, float health, GameMode mode) {
+  setGameMode(mode);
+  spawnPoint = spawn;
+  position = previousPosition = feet;
+  motion = glm::dvec3(0.0);
+  fallDistance = 0.0;
+  hp = std::clamp(health, 1.0f, kMaxHealth);
+  stepLift = 0.0f;
+  frozen = true;
+}
+
 void Player::setGameMode(GameMode mode) {
   if (mode == currentGameMode) {
     return;

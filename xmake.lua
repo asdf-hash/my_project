@@ -70,9 +70,11 @@ rule_end()
 -- CPU terrain generation + meshing, shared by the engine and the tests so it is compiled once.
 target("cpu_world")
     set_kind("static")
-    add_files("src/cpu_world.cpp", "src/cpu_mesher.cpp", "src/cpu_light.cpp")
-    -- No FMA contraction in the terrain port: AVX2 and scalar builds then give bit-identical heights.
-    add_files("src/terrain_cpu.cpp", {cxflags = "-ffp-contract=off"})
+    add_files("src/cpu_world.cpp", "src/cpu_mesher.cpp", "src/cpu_light.cpp", "src/world_save.cpp",
+              "src/lod_overrides.cpp", "src/world_gen.cpp", "src/mc_seed.cpp")
+    -- No FMA contraction in the terrain ports: AVX2 and scalar builds then give bit-identical heights, and the
+    -- Minecraft terrain (shared HLSL compiled as C++) rounds like the shader.
+    add_files("src/terrain_cpu.cpp", "src/mc_terrain_cpu.cpp", {cxflags = "-ffp-contract=off"})
     -- simd.hpp falls back to scalar lanes without this. Public so users of the headers match.
     -- x86-64-v3 = AVX2 + FMA + BMI1/2 + LZCNT (tzcnt/blsr in the mesher bit loops): Haswell or newer.
     add_cxflags("-march=x86-64-v3", {public = true, force = true})
@@ -85,7 +87,7 @@ target("engine")
     add_deps("cpu_world")
     add_files("src/main.cpp", "src/renderer.cpp", "src/camera.cpp", "src/block_registry.cpp", "src/player.cpp", "src/gui.cpp",
               "src/inventory.cpp", "src/screens.cpp", "src/item_entity.cpp", "src/collision.cpp",
-              "src/stb_image_impl.cpp")
+              "src/stb_image_impl.cpp", "src/world_select.cpp")
     -- vulkan.hpp/glm/glfw parsed once, not on every renderer.cpp edit (~5 s).
     set_pcxxheader("src/pch.hpp")
     add_rules("slang")
@@ -143,3 +145,10 @@ target("inventory_tests")
     add_deps("cpu_world")
     add_files("tests/inventory_tests.cpp", "src/inventory.cpp", "src/gui.cpp", "src/screens.cpp",
               "src/item_entity.cpp", "src/collision.cpp")
+
+-- Minecraft world type: seeding vs tools/gen_mc_terrain.py, CPU sampler, heights. `xmake build mc_terrain_tests && xmake run mc_terrain_tests`
+target("mc_terrain_tests")
+    set_kind("binary")
+    set_default(false)
+    add_deps("cpu_world")
+    add_files("tests/mc_terrain_tests.cpp")

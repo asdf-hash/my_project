@@ -3,3 +3,4 @@
 pipeline_cache.bin
 pipeline_cache.bin.tmp
 /.vscode/compile_commands.json
+tools/vanilla_26.3/

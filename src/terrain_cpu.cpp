@@ -1,7 +1,9 @@
 #include "terrain_cpu.hpp"
 
+#include "mc_terrain_cpu.hpp"
 #include "simd.hpp"
 #include "world.hpp"
+#include "world_gen.hpp"
 
 // Line-by-line port of terrain_noise.hlsl. Operation order follows the shader so both sides round alike; the
 // remaining few-ulp differences (FMA contraction, division) are absorbed by world::kCpuSeamBias.
@@ -488,7 +490,9 @@ F8 sampleTerrainHeight(const V2 &p, F8 *outGradX = nullptr, F8 *outGradZ = nullp
   const F8 floorBlend =
       simd::max(F8(LAND_FLOOR_SMOOTHING) - simd::abs(eroded - F8(LAND_FLOOR)), F8(0.0f)) / F8(LAND_FLOOR_SMOOTHING);
   const F8 floored = simd::max(eroded, F8(LAND_FLOOR)) + floorBlend * floorBlend * F8(LAND_FLOOR_SMOOTHING) * F8(0.25f);
-  const F8 surface = floored * landWeight + eroded * (F8(1.0f) - landWeight); // exact floor where landWeight = 1
+  // Exact floor where landWeight = 1 by selection, as terrain_noise.hlsl (the GPU may reassociate the blend).
+  const F8 surface =
+      simd::select(landWeight >= F8(1.0f), floored, floored * landWeight + eroded * (F8(1.0f) - landWeight));
   return simd::clamp(surface, TERRAIN_MIN_HEIGHT, TERRAIN_MAX_HEIGHT);
 }
 
@@ -499,12 +503,21 @@ V2 positions(const int32_t *worldX, const int32_t *worldZ) {
 
 } // namespace
 
+// Minecraft worlds forward to mc_terrain_cpu.cpp; the dither is shared by every world type.
 void sampleHeights8(const int32_t *worldX, const int32_t *worldZ, float *out) {
+  if (worldgen::activeType() == worldgen::WorldType::Minecraft) {
+    mcterrain::sampleHeights8(worldX, worldZ, out);
+    return;
+  }
   sampleTerrainHeight(positions(worldX, worldZ)).store(out);
 }
 
 void sampleHeightsGrad8(const int32_t *worldX, const int32_t *worldZ, float *outHeight, float *outGradX,
                         float *outGradZ) {
+  if (worldgen::activeType() == worldgen::WorldType::Minecraft) {
+    mcterrain::sampleHeightsGrad8(worldX, worldZ, outHeight, outGradX, outGradZ);
+    return;
+  }
   F8 gradX;
   F8 gradZ;
   sampleTerrainHeight(positions(worldX, worldZ), &gradX, &gradZ).store(outHeight);

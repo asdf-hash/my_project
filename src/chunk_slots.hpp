@@ -141,10 +141,13 @@ public:
    * @param chunks Columns of a ClipmapResult.
    * @param neighborLods Packed neighbor LODs per entry of `chunks` (ClipmapResult::neighborLods).
    * @param fullRebuild Drop every slot first and treat all columns as new.
+   * @param epochs Per entry of `chunks`: version of the edited voxels it reads (0: none), or null for all 0. A change
+   *        makes it a new column, so exactly the tiles whose edits changed are regenerated.
    * @return the GPU work (retired and new column slots) for the change.
    */
   ChunkRemeshPlan update(const std::vector<world::ChunkLod> &chunks, const std::vector<uint32_t> &neighborLods,
-                         bool fullRebuild) {
+                         bool fullRebuild, const std::vector<uint64_t> *epochs = nullptr) {
+    const auto epochOf = [&](size_t i) { return epochs != nullptr ? (*epochs)[i] : 0u; };
     ChunkRemeshPlan plan;
     plan.fullRebuild = fullRebuild;
     if (fullRebuild) {
@@ -157,7 +160,7 @@ public:
     }
     std::vector<size_t> added;
     for (size_t i = 0; i < chunks.size(); ++i) {
-      const auto it = columns_.find(keyOf(chunks[i], neighborLods[i]));
+      const auto it = columns_.find(keyOf(chunks[i], neighborLods[i], epochOf(i)));
       if (it != columns_.end()) {
         it->second.seen = true;
       } else {
@@ -187,7 +190,7 @@ public:
       slotCoords_[entry.columnSlot] = chunks[i];
       slotNeighborLods_[entry.columnSlot] = neighborLods[i];
       plan.newColumns.push_back(entry.columnSlot);
-      columns_.emplace(keyOf(chunks[i], neighborLods[i]), entry);
+      columns_.emplace(keyOf(chunks[i], neighborLods[i], epochOf(i)), entry);
     }
     return plan;
   }
@@ -210,6 +213,7 @@ private:
   struct ColumnKey {
     int32_t x, z, lod;
     uint32_t neighborLods; // border heights depend on the neighbors' LODs, so a change means a new column
+    uint64_t epoch;        // edited voxels it reads (EditedLod::epoch)
     bool operator==(const ColumnKey &) const = default;
   };
   struct ColumnKeyHash {
@@ -217,6 +221,7 @@ private:
       uint64_t h = static_cast<uint32_t>(key.x) * 0x9e3779b97f4a7c15ull;
       h ^= (static_cast<uint64_t>(static_cast<uint32_t>(key.z)) << 21) + static_cast<uint32_t>(key.lod);
       h ^= static_cast<uint64_t>(key.neighborLods) * 0xc2b2ae3d27d4eb4full;
+      h ^= key.epoch * 0x165667b19e3779f9ull;
       return static_cast<size_t>(h ^ (h >> 29));
     }
   };
@@ -226,8 +231,8 @@ private:
   };
 
   /** Slot-table key of a clipmap column. */
-  static ColumnKey keyOf(const world::ChunkLod &chunk, uint32_t neighborLods) {
-    return {chunk.x, chunk.z, chunk.lod, neighborLods};
+  static ColumnKey keyOf(const world::ChunkLod &chunk, uint32_t neighborLods, uint64_t epoch) {
+    return {chunk.x, chunk.z, chunk.lod, neighborLods, epoch};
   }
 
   std::unordered_map<ColumnKey, ColumnEntry, ColumnKeyHash> columns_;

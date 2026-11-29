@@ -7,11 +7,13 @@
 // while in the desired, ready or applied square, so CPU and GPU coverage always overlap during a switch.
 
 #include "cpu_chunk.hpp"
+#include "world_save.hpp"
 
 #include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +24,20 @@
 namespace cpuworld {
 
 using ChunkXZ = std::array<int32_t, 2>; // chunk column (x, z), in chunks
+
+/**
+ * Block ids of chunk `chunkY` of a column: its stored voxels, or what generation fills an unstored chunk with.
+ *
+ * @param out Indexed like VoxelChunk::ids.
+ */
+void columnChunkIds(const Column &column, int32_t chunkY, const TerrainBlockIds &ids,
+                    std::array<uint16_t, kVoxelsPerChunk> &out);
+
+/**
+ * Generate a column and apply saved voxels to it (as a load from the save would), for any thread.
+ */
+std::shared_ptr<Column> generateSavedColumn(int32_t cx, int32_t cz, const TerrainBlockIds &ids,
+                                            const save::SavedColumn &saved);
 
 /**
  * Generate a column: padded heights, dither, trees, and voxel chunks for every chunk that can hold a face.
@@ -43,7 +59,6 @@ struct ColumnMeshEvent {
   std::vector<ChunkMesh> chunks;
 };
 
-using BlockXYZ = std::array<int32_t, 3>; // world block coordinates
 
 struct BlockHit {
   BlockXYZ block{};  // the solid block hit
@@ -109,6 +124,13 @@ public:
    */
   bool placeBlock(int32_t x, int32_t y, int32_t z, uint16_t id);
   /**
+   * Set every cell of the box [min, max] (inclusive) to `id` (kAir digs) in one edit batch: one remesh per touched
+   * chunk instead of one per cell. Cells in unloaded columns or outside the height envelope are skipped. Main thread.
+   *
+   * @return cells changed.
+   */
+  size_t fillBox(const BlockXYZ &min, const BlockXYZ &max, uint16_t id);
+  /**
    * Every kOceanFlowSeconds, flood ocean one block into adjacent air cells below sea level (edited cells, then their
    * air neighbors), remeshing once per step. A cell over air floods the cell right below it instead and fills on
    * a later step. Main thread, once per frame.
@@ -118,6 +140,16 @@ public:
   void tickFluids(double now);
   static constexpr double kOceanFlowSeconds = 0.25;
   static constexpr size_t kOceanFlowCellsPerStep = 4096;
+  /**
+   * Save edited columns through `store`: when they unload, and on saveLoaded(). Saved columns replace freshly
+   * generated ones when they load again. Set before the first update(); null disables saving.
+   */
+  void setStore(std::shared_ptr<save::WorldStore> store) { store_ = std::move(store); }
+  /** Called with each edited column as it unloads (e.g. to downsample it for the GPU LOD). Main thread. */
+  void setUnloadHook(std::function<void(std::shared_ptr<const Column>)> hook) { unloadHook_ = std::move(hook); }
+  /** Store every loaded edited column (autosave / exit). Main thread. */
+  void saveLoaded();
+
   /** Whether chunk column (cx, cz) is loaded. Main thread. */
   bool columnLoaded(int32_t cx, int32_t cz) const;
   /** Loaded column, or null. Main thread. Edits replace the column, so don't keep the pointer across them. */
@@ -191,9 +223,14 @@ private:
   struct Result {
     std::shared_ptr<const Column> column;
     std::vector<ChunkMesh> meshes;
+    std::vector<BlockXYZ> flow; // restored ocean flow cells
   };
+  /** Pending flow cells inside column (cx, cz); `take` removes them from flowCandidates_. */
+  std::vector<BlockXYZ> flowIn(int32_t cx, int32_t cz, bool take);
 
   TerrainBlockIds ids_;
+  std::shared_ptr<save::WorldStore> store_; // set before workers see jobs; thread-safe itself
+  std::function<void(std::shared_ptr<const Column>)> unloadHook_;
   // Main thread only.
   std::unordered_map<uint64_t, std::shared_ptr<const Column>> columns_; // by key()
   std::optional<ChunkXZ> desiredCenter_;

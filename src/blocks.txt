@@ -51,6 +51,8 @@ density = 2600
 hardness = 1.5
 requires_tool = true
 all = stone.png
+lod_side = stone.png
+lod_tint = 0.9 0.9 0.9
 
 [sand]
 density = 1600

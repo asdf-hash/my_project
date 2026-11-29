@@ -7,6 +7,7 @@
 #include "../src/simd.hpp"
 #include "../src/terrain_cpu.hpp"
 #include "../src/vegetation.hpp"
+#include "../src/world_gen.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -405,7 +406,7 @@ void checkFill(const Column &column) {
             int t[3];
             bool near = false;
             for (int k = 0; k < 3; ++k) {
-              t[k] = world::kTransitionHeights[k] + int(std::round(dither * world::kTransitionDither[k]));
+              t[k] = worldgen::activeLayers().heights[k] + int(std::round(dither * worldgen::activeLayers().dither[k]));
               near |= wy >= t[k] - 1 && wy < t[k] + 1;
             }
             const int my = near ? h : wy;
@@ -960,7 +961,7 @@ int main() {
               terrain::sampleHeightsGrad8(xs, zs, h, gx, gz);
               const int32_t ground = int32_t(std::floor(h[0]));
               const int steepness = treeSteepness(gx[0], gz[0]);
-              const bool bandOk = ground >= TREE_MIN_GROUND && ground <= TREE_MAX_GROUND;
+              const bool bandOk = ground >= TREE_MIN_GROUND && ground <= treeMaxGround();
               // computeTreeColumn's LOD 4+ rule: the regions' accepted candidates covering the column.
               f = false;
               for (int32_t rz = columnZ >> 5; rz <= (columnZ + scale - 1) >> 5 && bandOk && !f; ++rz)

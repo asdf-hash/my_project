@@ -49,7 +49,17 @@ VEG_CONST int TREE_MAX_ABOVE = 12;
 // Trunk ground band: above beach sand (world::kTransitionHeights[0] = 2) and below the lowest dithered grass / stone
 // boundary (320 - 40), so the float material dither never decides a tree.
 VEG_CONST int TREE_MIN_GROUND = 3;
-VEG_CONST int TREE_MAX_GROUND = 279;
+VEG_CONST int TREE_MAX_GROUND = 279; // Default world type; treeMaxGround() is the active world type's
+#ifdef __cplusplus
+/** Highest tree ground of the active world type (world_gen.cpp, worldgen::Layers::treeMaxGround). */
+int treeMaxGround();
+#else
+// chunk_compute_mc.slang defines its world type's band before including.
+#ifndef TREE_MAX_GROUND_ACTIVE
+#define TREE_MAX_GROUND_ACTIVE TREE_MAX_GROUND
+#endif
+int treeMaxGround() { return TREE_MAX_GROUND_ACTIVE; }
+#endif
 // Density: Voronoi biomes (forest / woodland / plains) on a warped, jittered 256-block grid; inside one, 32-block
 // clump noise blends the keep chance between the biome's min and max (of 256). Then slope (treeGroundOk).
 VEG_CONST int TREE_BIOME_SHIFT = 8;  // 256-block Voronoi grid
@@ -321,7 +331,7 @@ VEG_FN bool treeSlopeOk(int steepness, uint roll) { return roll < treeSlopeKeep(
  * @return true if the tree is kept.
  */
 VEG_FN bool treeGroundOk(int ground, int steepness, uint shape) {
-  return ground >= TREE_MIN_GROUND && ground <= TREE_MAX_GROUND && treeSlopeOk(steepness, treeSlopeRoll(shape));
+  return ground >= TREE_MIN_GROUND && ground <= treeMaxGround() && treeSlopeOk(steepness, treeSlopeRoll(shape));
 }
 
 /**

@@ -18,6 +18,8 @@ struct UniformBuffer {
   float4x4 cullMvp;           // task-shader frustum test: mvp, or the frozen one while LOD freeze (G) is on
   float4 cullCameraPosition;  // run / quad facing tests: camera, or the frozen eye
   float4x4 cullPreviousMvp;   // Hi-Z test: the matrices the Hi-Z was built with (frozen with it under G)
+  float4 layerHeights;        // xyz: the world type's layer tops (worldgen::Layers::heights), for smooth mode
+  float4 layerDither;         // xyz: their per-column dither, blocks (worldgen::Layers::dither)
 };
 
 [[vk::binding(1, 0)]]

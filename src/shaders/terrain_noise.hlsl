@@ -402,7 +402,10 @@ float sampleTerrainHeightGrad(int worldX, int worldZ, int lodScale, out float2 g
   const float landWeight = smoothstepD(0.0f, COAST_BAND, continentLayer + ELEVATION_BIAS).x;
   const float floorBlend = max(LAND_FLOOR_SMOOTHING - abs(eroded - LAND_FLOOR), 0.0f) / LAND_FLOOR_SMOOTHING;
   const float floored = max(eroded, LAND_FLOOR) + floorBlend * floorBlend * LAND_FLOOR_SMOOTHING * 0.25f;
-  const float surface = floored * landWeight + eroded * (1.0f - landWeight); // exact floor where landWeight = 1
+  // Exact floor where landWeight = 1 by selection, not by the blend: drivers may rewrite the blend as
+  // eroded + landWeight * (floored - eroded), which lands an ULP under LAND_FLOOR and floors a block lower (pits).
+  const float surface =
+      landWeight >= 1.0f ? floored : floored * landWeight + eroded * (1.0f - landWeight);
 
   return clamp(surface, TERRAIN_MIN_HEIGHT, TERRAIN_MAX_HEIGHT);
 }

@@ -8,6 +8,15 @@
 
 inline constexpr std::uint32_t MAX_LOD = 8;
 
+/**
+ * Multiplier on each LOD's start distance relative to the pure doubling (2^lod). LOD 0 and 1 bands are widened (finer
+ * detail further out, where it shows), LOD 2 and 3 bands narrowed (far enough that the coarser cells barely show);
+ * LOD 4 onward start where they always did. Must be non-decreasing in start distance (2^lod * scale).
+ *
+ * Bands, in units of the unscaled LOD 0 distance: LOD 0 [0, 3), LOD 1 [3, 7), LOD 2 [7, 12), LOD 3 [12, 16), LOD 4 [16, 32).
+ */
+inline constexpr std::array<double, MAX_LOD> kLodDistanceScale = {1.0, 1.5, 1.75, 1.5, 1.0, 1.0, 1.0, 1.0};
+
 struct TargetResolution {
   std::uint32_t width;
   std::uint32_t height;
@@ -35,7 +44,7 @@ inline std::array<float, MAX_LOD> initializeLodDistanceSquared(float screenPerce
   const float thresholdPixels = screenPercentage * static_cast<float>(resolution.height);
   std::array<float, MAX_LOD> distances{};
   for (std::uint32_t lod = 0; lod < MAX_LOD; ++lod) {
-    const float voxelScale = static_cast<float>(1u << lod);
+    const float voxelScale = static_cast<float>(1u << lod) * static_cast<float>(kLodDistanceScale[lod]);
     const float distance = voxelScale * focalLengthPixels / thresholdPixels;
     distances[lod] = distance * distance;
   }
@@ -80,7 +89,8 @@ inline constexpr std::uint32_t calculateClipmapCapacity(float screenPercentage, 
   for (std::uint32_t lod = 0; lod < MAX_LOD; ++lod) {
     const std::uint32_t scale = 1u << lod;
     const double transitionRadius =
-        lod + 1u < MAX_LOD ? std::min(maxRadius, static_cast<double>(1u << (lod + 1u)) / distanceDenominator)
+        lod + 1u < MAX_LOD ? std::min(maxRadius, static_cast<double>(1u << (lod + 1u)) * kLodDistanceScale[lod + 1u] /
+                                                         distanceDenominator)
                            : maxRadius;
     const double cellsAcross = (2.0 * (transitionRadius + distanceEpsilon)) / (static_cast<double>(chunkSize) * scale);
     const auto wholeCells = static_cast<std::uint64_t>(cellsAcross);

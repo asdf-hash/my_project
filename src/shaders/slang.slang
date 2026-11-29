@@ -681,9 +681,6 @@ StructuredBuffer<float2> SmoothHeights;
 
 static const uint LOD_GRID_SIDE = 35u;          // renderer.cpp LOD_GRID_SIDE: 33 corners + the skirt ring
 static const uint SMOOTH_HEIGHT_STRIDE = 34u;   // padded column grid (chunk_compute.slang HEIGHT_STRIDE)
-// Layer tops and their dither (chunk_compute.slang TRANSITION_HEIGHTS / TRANSITION_DITHER).
-static const int SMOOTH_TRANSITION_HEIGHTS[3] = { 2, 320, 600 };
-static const float SMOOTH_TRANSITION_DITHER[3] = { 0.0f, 40.0f, 40.0f };
 
 /** SmoothHeights entry of padded grid point (l, m) (0..33 each: corner l - 1) of column slot `slot`. */
 float2 smoothHeightAt(uint slot, uint l, uint m) {
@@ -737,8 +734,8 @@ SceneFragmentOutput smoothLodFragMain(SmoothVertex input) {
   uint layer = 0u;
   [unroll]
   for (uint t = 0u; t < 3u; ++t) {
-    layer += uint(input.world.y + 0.5f >=
-                  float(SMOOTH_TRANSITION_HEIGHTS[t]) + round(input.dither * SMOOTH_TRANSITION_DITHER[t]));
+    // The world type's layer tops and dither (chunk_compute.slang TRANSITION_HEIGHTS / TRANSITION_DITHER).
+    layer += uint(input.world.y + 0.5f >= ubo.layerHeights[t] + round(input.dither * ubo.layerDither[t]));
   }
   const float up = normalize(input.normal).y;
   const uint blockType = up > 0.8f ? drawParams.layerBlocks[layer]

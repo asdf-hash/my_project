@@ -1,0 +1,184 @@
+#include "world_select.hpp"
+
+#include <GLFW/glfw3.h>
+
+#include <algorithm>
+#include <random>
+
+#include "mc_seed.hpp"
+#include "world_gen.hpp"
+
+namespace worldselect {
+namespace {
+
+constexpr std::uint32_t kGray = 0xffa0a0a0u;
+constexpr std::uint32_t kYellow = 0xffffff55u;
+constexpr std::uint32_t kRed = 0xffff5555u;
+constexpr std::size_t kMaxNameLength = 32;
+constexpr std::size_t kMaxSeedLength = 32;
+constexpr int kLineHeight = 12;
+
+/** Display name of a world type: "Default", "Minecraft". */
+std::string typeLabel(worldgen::WorldType type) {
+  std::string label(worldgen::typeName(type));
+  label[0] = static_cast<char>(label[0] - 'a' + 'A');
+  return label;
+}
+
+} // namespace
+
+std::string describe(const std::optional<save::WorldInfo> &info) {
+  const auto type = static_cast<worldgen::WorldType>(info ? info->type : 0);
+  if (type != worldgen::WorldType::Minecraft) {
+    return typeLabel(worldgen::WorldType::Default);
+  }
+  return typeLabel(type) + ", seed " + std::to_string(info->seed);
+}
+
+std::int64_t randomSeed() {
+  std::random_device device;
+  return static_cast<std::int64_t>((static_cast<std::uint64_t>(device()) << 32u) | device());
+}
+
+Menu::Menu() : worlds(save::listWorlds()) {
+  for (const std::string &world : worlds) {
+    descriptions.push_back(describe(save::readWorldInfo(save::worldDirectory(world))));
+  }
+}
+
+void Menu::key(int key) {
+  if (chosen) {
+    return;
+  }
+  const int count = static_cast<int>(worlds.size()) + 1; // + "New world"
+  if (!creating) {
+    if (key == GLFW_KEY_UP) {
+      selected = (selected + count - 1) % count;
+    } else if (key == GLFW_KEY_DOWN) {
+      selected = (selected + 1) % count;
+    } else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
+      if (selected < static_cast<int>(worlds.size())) {
+        chosen = Choice{.name = worlds[static_cast<std::size_t>(selected)], .create = std::nullopt};
+      } else {
+        creating = true;
+        field = kName;
+        error.clear();
+      }
+    }
+    return;
+  }
+  switch (key) {
+  case GLFW_KEY_ESCAPE:
+    creating = false;
+    error.clear();
+    break;
+  case GLFW_KEY_UP:
+    field = (field + kFieldCount - 1) % kFieldCount;
+    break;
+  case GLFW_KEY_DOWN:
+  case GLFW_KEY_TAB:
+    field = (field + 1) % kFieldCount;
+    break;
+  case GLFW_KEY_LEFT:
+  case GLFW_KEY_RIGHT:
+    if (field == kType) {
+      const int types = static_cast<int>(worldgen::kWorldTypes.size());
+      typeIndex = (typeIndex + (key == GLFW_KEY_LEFT ? types - 1 : 1)) % types;
+    }
+    break;
+  case GLFW_KEY_BACKSPACE: {
+    std::string *text = field == kName ? &name : (field == kSeed ? &seedText : nullptr);
+    if (text != nullptr && !text->empty()) {
+      text->pop_back();
+    }
+    break;
+  }
+  case GLFW_KEY_ENTER:
+  case GLFW_KEY_KP_ENTER:
+    if (field == kCreate) {
+      createWorld();
+    } else {
+      field = (field + 1) % kFieldCount;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+void Menu::character(unsigned codepoint) {
+  if (!creating || chosen || codepoint < 0x20u || codepoint > 0x7eu) {
+    return; // printable ASCII only (the GUI font)
+  }
+  const char c = static_cast<char>(codepoint);
+  if (field == kName && name.size() < kMaxNameLength) {
+    // Folder-safe names: letters, digits, '-' and '_'; spaces become '_'.
+    const char lower = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    if ((lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') || lower == '-' || lower == '_') {
+      name.push_back(lower);
+    } else if (lower == ' ') {
+      name.push_back('_');
+    }
+  } else if (field == kSeed && seedText.size() < kMaxSeedLength) {
+    seedText.push_back(c);
+  }
+}
+
+void Menu::createWorld() {
+  if (name.empty()) {
+    error = "Enter a name";
+    field = kName;
+    return;
+  }
+  if (std::ranges::find(worlds, name) != worlds.end()) {
+    error = "A world named " + name + " exists";
+    field = kName;
+    return;
+  }
+  save::WorldInfo info;
+  info.type = static_cast<std::uint8_t>(worldgen::kWorldTypes[static_cast<std::size_t>(typeIndex)]);
+  info.seed = seedText.empty() ? randomSeed() : mcseed::seedFromText(seedText);
+  chosen = Choice{.name = name, .create = info};
+}
+
+void Menu::draw(gui::Batch &batch, const gui::Context &context) const {
+  const gui::Font &font = *context.font;
+  const int centerX = batch.width() / 2;
+  int y = std::max(batch.height() / 2 - 80, 8);
+  batch.fill(0, 0, batch.width(), batch.height(), 0xff202428u);
+  const auto line = [&](std::string_view text, std::uint32_t color) {
+    batch.centeredText(font, text, centerX, y, color);
+    y += kLineHeight;
+  };
+  if (!creating) {
+    line("Select World", gui::kWhite);
+    y += kLineHeight / 2;
+    for (std::size_t i = 0; i <= worlds.size(); ++i) {
+      const bool isNew = i == worlds.size();
+      const std::string label = isNew ? "[ New world ]" : worlds[i] + "  (" + descriptions[i] + ")";
+      const bool active = static_cast<int>(i) == selected;
+      line(active ? "> " + label + " <" : label, active ? kYellow : (isNew ? kGray : gui::kWhite));
+    }
+    y += kLineHeight / 2;
+    line("Up/Down: choose   Enter: play", kGray);
+    return;
+  }
+  const auto worldType = worldgen::kWorldTypes[static_cast<std::size_t>(typeIndex)];
+  const std::string fields[kFieldCount] = {
+      "Name: " + name + (field == kName ? "_" : ""),
+      "Type: < " + typeLabel(worldType) + " >",
+      "Seed: " + (seedText.empty() && field != kSeed ? std::string("(random)") : seedText + (field == kSeed ? "_" : "")),
+      "[ Create ]"};
+  line("Create World", gui::kWhite);
+  y += kLineHeight / 2;
+  for (int f = 0; f < kFieldCount; ++f) {
+    line(f == field ? "> " + fields[f] + " <" : fields[f], f == field ? kYellow : gui::kWhite);
+  }
+  y += kLineHeight / 2;
+  if (!error.empty()) {
+    line(error, kRed);
+  }
+  line("Up/Down: field   Left/Right: type   Enter: next / create   Esc: back", kGray);
+}
+
+} // namespace worldselect

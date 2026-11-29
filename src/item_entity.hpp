@@ -10,6 +10,7 @@
 #include "collision.hpp"
 #include "item_stack.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <utility>
@@ -85,6 +86,18 @@ public:
    * @param collector The player, or null (spectator / no pickup).
    */
   void tick(const collision::CellQuery &world, JobPool *pool, const Collector *collector);
+
+  /**
+   * Serialize the bodies whose center is in chunk column (cx, cz) (chunks `chunkSize` blocks wide).
+   *
+   * @param remove Also take them out of the world (their column unloaded).
+   * @return the encoded bodies, empty when there are none.
+   */
+  std::vector<std::uint8_t> saveColumn(std::int32_t cx, std::int32_t cz, std::int32_t chunkSize, bool remove);
+  /** Add bodies encoded by saveColumn (malformed data is ignored). */
+  void loadSaved(const std::vector<std::uint8_t> &bytes);
+  /** Chunk columns holding at least one body. */
+  std::vector<std::array<std::int32_t, 2>> occupiedColumns(std::int32_t chunkSize) const;
 
   /** Wake sleeping bodies near a changed cell (a block broken or placed). */
   void wakeAround(std::int32_t x, std::int32_t y, std::int32_t z);

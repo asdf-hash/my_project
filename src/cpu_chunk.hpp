@@ -23,6 +23,7 @@ inline constexpr uint16_t kAir = 0xffffu;                       // block id of a
 // Stands for "some opaque terrain block" where a cell has no voxel storage (below a column's stored chunks).
 inline constexpr uint16_t kBuriedTerrain = 0;
 inline constexpr int32_t kVoxelsPerChunk = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE;
+using BlockXYZ = std::array<int32_t, 3>; // world block coordinates
 
 /** Floor division; `divisor` must be positive. */
 inline int32_t floorDiv(int32_t value, int32_t divisor) {
