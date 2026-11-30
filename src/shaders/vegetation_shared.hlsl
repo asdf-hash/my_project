@@ -14,18 +14,26 @@ struct int2 {
 };
 #define VEG_CONST inline constexpr
 #define VEG_FN inline
+// The world's hash salt (worldgen::setActive): XORed into every hashCell seed, so terrain, trees and dither follow the
+// world seed. 0 for worlds from before seeded generation (their terrain is unchanged).
+inline uint gWorldSalt = 0;
+#define VEG_WORLD_SALT ::vegetation::gWorldSalt
 #else
 #define VEG_CONST static const
 #define VEG_FN
+// The includer defines it (chunk_compute.slang: the dispatch's worldSalt push constant).
+#ifndef VEG_WORLD_SALT
+#define VEG_WORLD_SALT 0u
+#endif
 #endif
 
 /**
- * Integer hash of a 2D lattice cell. SIMD twin in terrain_cpu.cpp.
+ * Integer hash of a 2D lattice cell, salted by the world (VEG_WORLD_SALT). SIMD twin in terrain_cpu.cpp.
  *
  * @return 32 well-mixed bits.
  */
 VEG_FN uint hashCell(int2 cell, uint seed) {
-  uint h = uint(cell.x) * 0x8da6b343u ^ uint(cell.y) * 0xd8163841u ^ seed;
+  uint h = uint(cell.x) * 0x8da6b343u ^ uint(cell.y) * 0xd8163841u ^ seed ^ VEG_WORLD_SALT;
   h ^= h >> 16u;
   h *= 0x7feb352du;
   h ^= h >> 15u;

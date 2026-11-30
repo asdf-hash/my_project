@@ -35,8 +35,15 @@ struct Layers {
 };
 const Layers &layersOf(WorldType type);
 
-/** Select the generator for this run's world. Call before any terrain is sampled. */
-void setActive(WorldType type, std::int64_t seed);
+/**
+ * Select the generator for this run's world. Call before any terrain is sampled.
+ *
+ * @param seeded Salt every hashCell with the seed (vegetation::gWorldSalt), so the Default terrain, trees and
+ *     dither follow it. False for worlds from before seeded generation: salt 0 keeps their terrain unchanged.
+ */
+void setActive(WorldType type, std::int64_t seed, bool seeded = false);
+/** hashCell salt of a seed: splitmix64 folded to 32 bits. */
+std::uint32_t saltOf(std::int64_t seed);
 WorldType activeType();
 std::int64_t activeSeed();
 const Layers &activeLayers();

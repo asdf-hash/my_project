@@ -2,8 +2,8 @@
 
 // Downsampled voxels of edited chunk columns for the GPU's LOD terrain. Each edited chunk column gets a mip
 // pyramid: level k holds the column at 2^k blocks per cell (32 >> k cells across, LOD 0..5), each cell merging its
-// 2x2x2 children: up to kBlockPriorityLevels any block beats air (thin builds survive the first LODs), above that the
-// most common one wins (air counts; ties prefer non-air, then the lower id). Cells outside the stored
+// 2x2x2 children: at every level any block beats air (thin builds survive every LOD), then the most common block wins
+// (ties prefer the lower id). Cells outside the stored
 // range follow the terrain the GPU generates there (Background). LOD 6 and 7 cells span several chunk columns and
 // are reduced from the level-5 cells under them, unedited ones from noise. The GPU replaces its own cells with these
 // pages and meshes them as voxels. Vulkan-free.
@@ -28,8 +28,6 @@ inline constexpr int kLevels = 8;       // LOD 0..7, as lod.hpp MAX_LOD
 inline constexpr int kColumnLevels = 6; // LOD 0..5: a chunk column is at least one cell wide
 inline constexpr int kPageHeight = CHUNK_SIZE; // cells per LOD chunk
 inline constexpr std::int32_t kHeightPageChunk = 0x1000; // chunkY of a footprint's height page (chunk_compute.slang)
-
-inline constexpr int kBlockPriorityLevels = 2; // LOD 1..2 prefer blocks over air
 
 /**
  * Most common of 8 block ids; ties prefer non-air, then the lower id.

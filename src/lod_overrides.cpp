@@ -181,7 +181,7 @@ Pyramid buildPyramid(const cpuworld::Column &column, const cpuworld::TerrainBloc
           const auto i = static_cast<std::size_t>((y * volume.width + z) * volume.width + x);
           clean[static_cast<std::size_t>(k)][i] = allClean ? 1u : 0u;
           volume.ids[i] = allClean ? pyramid.background.cell(k, x << k, z << k, cellY, ids)
-                                   : mode8(children, k <= kBlockPriorityLevels);
+                                   : mode8(children, true);
         }
       }
     }
@@ -277,7 +277,7 @@ std::uint16_t EditedLod::coarseCell(int lod, std::int32_t cx, std::int32_t cz, s
       }
     }
   }
-  return mode8(children);
+  return mode8(children, true);
 }
 
 std::vector<Page> EditedLod::tilePages(int lod, std::int32_t tileX, std::int32_t tileZ) const {

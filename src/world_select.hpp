@@ -49,7 +49,7 @@ private:
   bool creating = false;
   int field = kName;
   std::string name;
-  int typeIndex = 1; // worldgen::kWorldTypes: Minecraft by default for new worlds
+  int typeIndex = 0; // worldgen::kWorldTypes: Minecraft by default for new worlds
   std::string seedText;
   std::string error;
   std::optional<Choice> chosen;

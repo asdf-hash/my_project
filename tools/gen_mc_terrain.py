@@ -12,10 +12,10 @@ mc_terrain.hlsl):
                         terrain needs. The per-seed tables are built at runtime by src/mc_seed.cpp, a port
                         of the seeding below.
 
-With --fixture PATH it also writes the tables of --seed (default 0) as C++ arrays, the reference
-tests/mc_terrain_tests.cpp checks mc_seed.cpp against (tests/data/mc_tables_seed0.inc).
+With --fixture PATH it also writes the tables of --seed (default 0) as C++ arrays, a reference to check
+mc_seed.cpp against.
 
-Usage:   python3 tools/gen_mc_terrain.py [--seed 0 --fixture tests/data/mc_tables_seed0.inc]
+Usage:   python3 tools/gen_mc_terrain.py [--seed 0 --fixture PATH]
 
 The generator ASSERTS the structure of the vanilla data it relies on, so if a future Minecraft version
 changes terrain shaping, it fails loudly instead of silently producing different terrain.

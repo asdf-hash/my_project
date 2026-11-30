@@ -2,6 +2,7 @@
 
 #include "mc_terrain_cpu.hpp"
 #include "simd.hpp"
+#include "vegetation.hpp"
 #include "world.hpp"
 #include "world_gen.hpp"
 
@@ -75,14 +76,14 @@ N3 operator*(F8 s, const N3 &a) { return {s * a.v, s * a.dx, s * a.dz}; }
 F8 lerp(F8 x, F8 y, F8 s) { return x * (F8(1.0f) - s) + y * s; }
 
 /**
- * Integer hash of a lattice cell (terrain_noise.hlsl hashCell).
+ * Integer hash of a lattice cell (vegetation_shared.hlsl hashCell, salted by the world the same way).
  *
  * @param cx Cell x coordinate, in lattice cells.
  * @param cz Cell z coordinate, in lattice cells.
  * @return 32 well-mixed bits per lane.
  */
 I8 hashCell(I8 cx, I8 cz, uint32_t seed) {
-  I8 h = (cx * u32(0x8da6b343u)) ^ (cz * u32(0xd8163841u)) ^ u32(seed);
+  I8 h = (cx * u32(0x8da6b343u)) ^ (cz * u32(0xd8163841u)) ^ u32(seed ^ vegetation::gWorldSalt);
   h = h ^ simd::srl<16>(h);
   h = h * u32(0x7feb352du);
   h = h ^ simd::srl<15>(h);

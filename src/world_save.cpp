@@ -14,7 +14,7 @@ namespace {
 constexpr std::uint32_t kRegionMagic = 0x47525856u; // "VXRG"
 constexpr std::uint32_t kWorldMagic = 0x44575856u;  // "VXWD"
 constexpr std::uint32_t kLevelMagic = 0x564c5856u;  // "VXLV"
-constexpr std::uint32_t kLevelVersion = 1;
+constexpr std::uint32_t kLevelVersion = 2; // 2: + seeded
 
 std::optional<std::vector<std::uint8_t>> readFile(const std::filesystem::path &path) {
   std::ifstream file(path, std::ios::binary);
@@ -126,12 +126,17 @@ std::optional<WorldInfo> readWorldInfo(const std::filesystem::path &directory) {
     return std::nullopt;
   }
   Reader in{.data = bytes->data(), .size = bytes->size()};
-  if (in.get<std::uint32_t>() != kLevelMagic || in.get<std::uint32_t>() != kLevelVersion) {
+  if (in.get<std::uint32_t>() != kLevelMagic) {
+    return std::nullopt;
+  }
+  const auto version = in.get<std::uint32_t>();
+  if (version < 1 || version > kLevelVersion) {
     return std::nullopt;
   }
   WorldInfo info;
   info.type = in.get<std::uint8_t>();
   info.seed = in.get<std::int64_t>();
+  info.seeded = version >= 2 ? in.get<std::uint8_t>() : 0u;
   return in.ok ? std::optional<WorldInfo>(info) : std::nullopt;
 }
 
@@ -141,6 +146,7 @@ bool writeWorldInfo(const std::filesystem::path &directory, const WorldInfo &inf
   out.put(kLevelVersion);
   out.put(info.type);
   out.put(info.seed);
+  out.put(info.seeded);
   return writeFileAtomic(directory / "level.dat", out.bytes);
 }
 

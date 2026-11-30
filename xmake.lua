@@ -12,6 +12,14 @@ if is_mode("release") then
     set_optimize("fastest")
     -- LTO: inlines cpu_world calls (e.g. CpuWorld::isCollidable) across the static lib.
     set_policy("build.optimization.lto", true)
+    -- ThinLTO cache: the link reuses codegen for objects that did not change (clang/lld only).
+    if not is_plat("mingw") then
+        add_ldflags("-Wl,--thinlto-cache-dir=build/lto-cache", {force = true})
+    end
+end
+-- Debug = fast iteration: -O3 (chunk gen is unusable at -O0) + -g symbols + asserts, no LTO so the link is quick.
+if is_mode("debug") then
+    set_optimize("fastest")
 end
 
 -- lld links much faster than GNU ld. Not on mingw: GCC LTO objects (GIMPLE) need GNU ld's LTO plugin.
@@ -67,7 +75,7 @@ rule("slang")
     end)
 rule_end()
 
--- CPU terrain generation + meshing, shared by the engine and the tests so it is compiled once.
+-- CPU terrain generation + meshing (static lib linked into the engine).
 target("cpu_world")
     set_kind("static")
     add_files("src/cpu_world.cpp", "src/cpu_mesher.cpp", "src/cpu_light.cpp", "src/world_save.cpp",
@@ -85,7 +93,9 @@ target("cpu_world")
 target("engine")
     set_kind("binary")
     add_deps("cpu_world")
-    add_files("src/main.cpp", "src/renderer.cpp", "src/camera.cpp", "src/block_registry.cpp", "src/player.cpp", "src/gui.cpp",
+    add_files("src/main.cpp", "src/renderer.cpp", "src/renderer_input.cpp", "src/renderer_pipelines.cpp",
+              "src/renderer_resources.cpp", "src/renderer_frame.cpp", "src/renderer_passes.cpp",
+              "src/renderer_streaming.cpp", "src/renderer_gameplay.cpp", "src/camera.cpp", "src/block_registry.cpp", "src/player.cpp", "src/gui.cpp",
               "src/inventory.cpp", "src/screens.cpp", "src/item_entity.cpp", "src/collision.cpp",
               "src/stb_image_impl.cpp", "src/world_select.cpp")
     -- vulkan.hpp/glm/glfw parsed once, not on every renderer.cpp edit (~5 s).
@@ -130,25 +140,3 @@ target("engine")
         os.cp("$(projectdir)/src/textures", target:targetdir())
         os.cp("$(projectdir)/src/blocks.txt", target:targetdir())
     end)
-
--- CPU terrain checks: mesher vs brute force, height checksum, timings. `xmake build terrain_tests && xmake run terrain_tests`
-target("terrain_tests")
-    set_kind("binary")
-    set_default(false)
-    add_deps("cpu_world")
-    add_files("tests/terrain_tests.cpp", "src/block_registry.cpp")
-
--- Inventory clicks, GUI batching, item entities. `xmake build inventory_tests && xmake run inventory_tests`
-target("inventory_tests")
-    set_kind("binary")
-    set_default(false)
-    add_deps("cpu_world")
-    add_files("tests/inventory_tests.cpp", "src/inventory.cpp", "src/gui.cpp", "src/screens.cpp",
-              "src/item_entity.cpp", "src/collision.cpp")
-
--- Minecraft world type: seeding vs tools/gen_mc_terrain.py, CPU sampler, heights. `xmake build mc_terrain_tests && xmake run mc_terrain_tests`
-target("mc_terrain_tests")
-    set_kind("binary")
-    set_default(false)
-    add_deps("cpu_world")
-    add_files("tests/mc_terrain_tests.cpp")

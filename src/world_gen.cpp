@@ -36,9 +36,18 @@ std::optional<WorldType> typeFromName(std::string_view name) {
 
 const Layers &layersOf(WorldType type) { return type == WorldType::Minecraft ? kMinecraftLayers : kDefaultLayers; }
 
-void setActive(WorldType type, std::int64_t seed) {
+std::uint32_t saltOf(std::int64_t seed) {
+  std::uint64_t z = static_cast<std::uint64_t>(seed) + 0x9e3779b97f4a7c15ull;
+  z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27u)) * 0x94d049bb133111ebull;
+  z ^= z >> 31u;
+  return static_cast<std::uint32_t>(z ^ (z >> 32u));
+}
+
+void setActive(WorldType type, std::int64_t seed, bool seeded) {
   gType = type;
   gSeed = seed;
+  vegetation::gWorldSalt = seeded ? saltOf(seed) : 0u;
   gTables = type == WorldType::Minecraft ? std::make_unique<mcseed::Tables>(mcseed::makeTables(seed)) : nullptr;
   ++gGeneration;
 }

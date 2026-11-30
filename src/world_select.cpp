@@ -138,6 +138,7 @@ void Menu::createWorld() {
   save::WorldInfo info;
   info.type = static_cast<std::uint8_t>(worldgen::kWorldTypes[static_cast<std::size_t>(typeIndex)]);
   info.seed = seedText.empty() ? randomSeed() : mcseed::seedFromText(seedText);
+  info.seeded = 1;
   chosen = Choice{.name = name, .create = info};
 }
 

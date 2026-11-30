@@ -3,6 +3,7 @@
 #ifndef TERRAIN_MC
 #define TERRAIN_MC 0
 #endif
+#define VEG_WORLD_SALT dispatchParams.worldSalt // hashCell's world salt (vegetation_shared.hlsl)
 #include "terrain_noise.hlsl" // the Default heights, and perlinFbm for every type's layer dither
 #if TERRAIN_MC
 // The world seed's tables (mcseed::Tables): 4480 permutation words, then 210 sampler offsets as float bits.
@@ -79,6 +80,7 @@ struct DispatchParams {
   uint logBlock;    // world::kTreeLogBlock
   uint leavesBlock; // world::kTreeLeavesBlock
   uint overrideMask; // OverrideIndex capacity - 1 (a power of two); 0: no edited voxels anywhere
+  uint worldSalt;    // vegetation::gWorldSalt: XORed into every hashCell seed
 };
 
 // Heights for one 8x8 meshColumns group plus a 1-column border (AO and neighbor faces reach +-1).

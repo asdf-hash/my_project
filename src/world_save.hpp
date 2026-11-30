@@ -89,6 +89,9 @@ std::filesystem::path worldDirectory(std::string_view name);
 struct WorldInfo {
   std::uint8_t type = 0; // worldgen::WorldType
   std::int64_t seed = 0;
+  // 1: the seed salts every hashCell (worldgen::setActive). 0 for worlds made before seeded generation (level.dat
+  // version 1, or none), whose terrain ignored the seed and must stay as their edits were made on it.
+  std::uint8_t seeded = 0;
 };
 /** level.dat of a world directory; nullopt if missing or malformed (worlds from before level.dat: Default, 0). */
 std::optional<WorldInfo> readWorldInfo(const std::filesystem::path &directory);
