@@ -3,12 +3,7 @@
 // vectors like fragMain so TAA reprojects it instead of smearing it.
 
 #include "scene_ubo.hlsl"
-
-// Matches OutlineParams in renderer.cpp.
-struct OutlineParams {
-  float4 boxMin; // xyz: world-space box corner; w: line width in pixels
-  float4 boxMax; // xyz: opposite corner
-};
+#include "shading_shared.hlsl"
 
 [[vk::push_constant]]
 ConstantBuffer<OutlineParams> params;
@@ -104,12 +99,9 @@ struct OutlineFragmentOutput {
 /** Translucent black outline plus motion vectors (same encoding as fragMain in slang.slang). */
 [shader("fragment")]
 OutlineFragmentOutput outlineFragmentMain(OutlineVertex input) {
-  const float2 currentUv = input.pos.xy / ubo.renderSize;
-  const float2 previousNdc = input.previousClip.xy / input.previousClip.w;
-  const float2 previousUv = float2(previousNdc.x * 0.5f + 0.5f, 0.5f - previousNdc.y * 0.5f);
   OutlineFragmentOutput output;
   output.color = float4(0.0f, 0.0f, 0.0f, 0.8f);
-  output.motion = float4(previousUv - currentUv, input.previousClip.z / input.previousClip.w, input.pos.z);
+  output.motion = motionVector(input.pos, input.previousClip, ubo.renderSize);
   return output;
 }
 
@@ -154,19 +146,15 @@ CrackVertex crackVertexMain(uint vertexID: SV_VertexID) {
 /** Crack texel as a blend factor (see above); transparent texels are discarded. */
 [shader("fragment")]
 OutlineFragmentOutput crackFragmentMain(CrackVertex input) {
-  const int2 texel = clamp(int2(floor(input.uv * 16.0f)), int2(0, 0), int2(15, 15));
-  const float4 crack = blockTextures[NonUniformResourceIndex(uint(params.boxMin.w))].Load(int3(texel, 0));
+  const uint crackTexture = uint(params.boxMin.w);
+  const float4 crack = blockTextures[NonUniformResourceIndex(crackTexture)].Load(int3(blockTexel(input.uv), 0));
   if (crack.a < 0.5f) {
     discard;
   }
   // The texture is sRGB, so `crack` is linear; back to display space for Minecraft's factor.
-  const float3 display = select(crack.rgb <= 0.0031308f, crack.rgb * 12.92f,
-                                1.055f * pow(max(crack.rgb, 0.0f), 1.0f / 2.4f) - 0.055f);
-  const float2 currentUv = input.pos.xy / ubo.renderSize;
-  const float2 previousNdc = input.previousClip.xy / input.previousClip.w;
-  const float2 previousUv = float2(previousNdc.x * 0.5f + 0.5f, 0.5f - previousNdc.y * 0.5f);
+  const float3 display = linearToSrgb(crack.rgb);
   OutlineFragmentOutput output;
   output.color = float4(min(0.5f * pow(2.0f * display, 2.2f), 1.0f), 1.0f);
-  output.motion = float4(previousUv - currentUv, input.previousClip.z / input.previousClip.w, input.pos.z);
+  output.motion = motionVector(input.pos, input.previousClip, ubo.renderSize);
   return output;
 }

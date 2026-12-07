@@ -45,12 +45,12 @@ struct Inventory {
 };
 
 enum class ClickType {
-  Pickup,     // left / right click: take, place, swap, merge
-  QuickMove,  // shift-click
-  Swap,       // number key (button = hotbar 0-8) or F (button = kOffhand) over a slot
-  Clone,      // middle click (creative): full stack of the slot's item
-  Throw,      // Q over a slot: button 0 = one, 1 = whole stack (Ctrl+Q)
-  PickupAll,  // double-click: gather the carried item from every slot
+  Pickup,    // left / right click: take, place, swap, merge
+  QuickMove, // shift-click
+  Swap,      // number key (button = hotbar 0-8) or F (button = kOffhand) over a slot
+  Clone,     // middle click (creative): full stack of the slot's item
+  Throw,     // Q over a slot: button 0 = one, 1 = whole stack (Ctrl+Q)
+  PickupAll, // double-click: gather the carried item from every slot
 };
 
 // Where a slot sits in a menu and what it accepts.
@@ -98,7 +98,9 @@ public:
   void returnCarried(const DropFn &drop);
 
   const std::vector<Slot> &slots() const { return slotList; }
-  ItemStack &slotItem(int slotId) { return inventory->items[static_cast<size_t>(slotList[static_cast<size_t>(slotId)].index)]; }
+  ItemStack &slotItem(int slotId) {
+    return inventory->items[static_cast<size_t>(slotList[static_cast<size_t>(slotId)].index)];
+  }
   const ItemStack &slotItem(int slotId) const {
     return inventory->items[static_cast<size_t>(slotList[static_cast<size_t>(slotId)].index)];
   }
@@ -109,6 +111,12 @@ public:
   Inventory &inv() { return *inventory; }
 
 private:
+  /** Click outside the window: throw the carried stack (button 0) or one of it (button 1). */
+  void throwCarried(int button, const DropFn &drop);
+  /** Left (button 0) or right (button 1) click: take, place, swap or merge between the slot and the cursor. */
+  void pickup(int slotId, int button);
+  /** Double-click: gather the carried item from every slot. */
+  void gatherCarried(int button);
   void quickMove(int slotId);
   /** Merge `stack` into slots [begin, end), then fill empty ones (vanilla moveItemStackTo). */
   void moveTo(ItemStack &stack, int begin, int end);

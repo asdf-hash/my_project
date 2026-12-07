@@ -5,19 +5,22 @@
 //
 // Walking steps up ledges up to 1 block tall without jumping.
 // Controls: WASD move, Space jump (double-tap: toggle flight), Shift sneak (fly: descend), Ctrl or double-tap W
-// sprint. Game modes change only through the F3+F4 switcher (renderer.cpp); in spectator, E or the scroll wheel
+// sprint. Game modes change only through the F3+F4 switcher (game.cpp); in spectator, E or the scroll wheel
 // cycles the fly speed.
 // Game modes follow Minecraft: survival and adventure take damage and can't fly; creative flies (double-tap Space)
-// and is invulnerable; spectator flies through blocks. Which blocks can be broken or placed is up to the renderer.
+// and is invulnerable; spectator flies through blocks. Which blocks can be broken or placed is up to Game (game.cpp).
 // In water: Space swims up, Shift sinks; sprinting while submerged sprint-swims (fast, follows the look pitch, in a
 // 0.6-block box that fits 1-block gaps).
 // Health: 20 points (10 hearts). Fall damage (see player.cpp) is harmless under 2.5 blocks and fatal around 15; high
 // falls into water hurt too. Flying resets the fall. One point regenerates every 4 seconds; at 0 the player respawns.
 
+#include "collision.hpp"
+
 #include <glm/glm.hpp>
 
 #include <array>
 #include <cstddef>
+#include <random>
 
 struct GLFWwindow;
 class Camera;
@@ -87,13 +90,13 @@ public:
   /** Respawn point. */
   const glm::dvec3 &spawnPosition() const { return spawnPoint; }
 
-  /** Times the player died (the renderer drops the inventory when it changes). */
+  /** Times the player died (Game drops the inventory when it changes). */
   std::uint32_t deathCount() const { return deaths; }
   /** Feet position at the last death. */
   const glm::dvec3 &deathPosition() const { return lastDeathPosition; }
 
   /** Eye position for rendering, interpolated between ticks. */
-  glm::vec3 eyePosition() const;
+  glm::dvec3 eyePosition() const;
   /** Field-of-view multiplier (sprinting widens it, as in Minecraft). */
   float fovMultiplier() const { return fovScale; }
   /** Current movement mode. */
@@ -137,6 +140,26 @@ private:
     bool sneak = false;
     bool sprint = false;
   };
+  // Horizontal acceleration per tick from full input, and the friction factor applied to horizontal motion after it.
+  struct Traction {
+    double speed = 0.0;
+    double friction = 0.0;
+  };
+
+  /** Spectator: fly by the camera without collision or ticks (deltaTime in seconds). */
+  void flySpectator(GLFWwindow *window, float deltaTime, const Camera &camera);
+  /** Move up out of terrain the player is stuck in (spawned inside it, or it changed). */
+  void popOutOfTerrain(const cpuworld::CpuWorld &world);
+  /** Read the held movement keys (none while the cursor is free); also ends a double-tap sprint once W is let go. */
+  Input readInput(GLFWwindow *window, bool captured);
+  /** Ease the eye height, step lift and FOV toward their targets (deltaTime in seconds). */
+  void smoothView(float deltaTime);
+  /** Water state at the start of a tick: whether the body (box shrunk vertically) and the eyes are in water. */
+  void updateWaterState(const cpuworld::CpuWorld &world);
+  /** Movement speed and friction for the current medium (air, ground, water) and sprinting. */
+  Traction currentTraction(bool flying, bool swimPhysics, bool sprintSwimming) const;
+  /** Count down the hurt flash and regenerate health. */
+  void updateHealthTimers();
 
   /**
    * Run one 20 Hz physics tick: water state, pose, input acceleration, collision, health, drag.
@@ -155,19 +178,8 @@ private:
    */
   void move(glm::dvec3 delta, bool sneakGuard, const cpuworld::CpuWorld &world);
 
-  /**
-   * Test an axis-aligned box against collidable blocks.
-   *
-   * @return true if any cell the box overlaps (touching a face doesn't count) is collidable.
-   */
-  bool boxCollides(const glm::dvec3 &minCorner, const glm::dvec3 &maxCorner, const cpuworld::CpuWorld &world) const;
-
-  /**
-   * Test an axis-aligned box against ocean cells (same cell loop as boxCollides).
-   *
-   * @return true if any cell the box overlaps is ocean.
-   */
-  bool boxInWater(const glm::dvec3 &minCorner, const glm::dvec3 &maxCorner, const cpuworld::CpuWorld &world) const;
+  /** The player's collision box standing at `feet` (bottom center), `height` blocks tall. */
+  collision::Box boxAt(const glm::dvec3 &feet, double height) const;
 
   /** Current box height for the pose (standing, sneaking or swimming), in blocks. */
   double boxHeight() const;
@@ -187,7 +199,7 @@ private:
   std::uint32_t deaths = 0;
   glm::dvec3 lastDeathPosition{0.0};
   GameMode lastGameMode = GameMode::Survival; // so the first F3+F4 starts on survival, like Minecraft
-  glm::dvec3 position{0.5, 100.0, 0.5}; // feet, center of the box's bottom face
+  glm::dvec3 position{0.5, 100.0, 0.5};       // feet, center of the box's bottom face
   glm::dvec3 previousPosition = position;
   glm::dvec3 motion{0.0};
   bool onGround = false;
@@ -207,6 +219,7 @@ private:
   glm::dvec3 spawnPoint{0.5, 100.0, 0.5};
   float hp = kMaxHealth;
   double fallDistance = 0.0;
+  std::mt19937 fallRandom{std::random_device{}()}; // fall damage variation
   int hurtTicks = 0;
   int regenTicks = 0;
 

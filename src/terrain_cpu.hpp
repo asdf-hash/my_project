@@ -4,6 +4,8 @@
 // a time with AVX2+FMA (scalar lanes without it, see simd.hpp). Always LOD 0: every noise octave runs.
 // Keep in sync with the shader: CPU-meshed chunks sit right next to GPU-meshed ones.
 
+#include "shaders/terrain_constants.hlsl"
+
 #include <cstdint>
 
 namespace terrain {
@@ -49,7 +51,7 @@ void sampleDither8(const int32_t *worldX, const int32_t *worldZ, float *out);
  * @param out Receives 8 continent elevations.
  */
 void sampleContinent8(const int32_t *worldX, const int32_t *worldZ, float *out);
-inline constexpr float kCoastBand = 24.0f;
+inline constexpr float kCoastBand = terrain_noise::COAST_BAND;
 
 /**
  * Sample the surface height at a single world column (broadcast to 8 lanes).

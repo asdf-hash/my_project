@@ -2,7 +2,7 @@
 
 #include <memory>
 
-#include "vegetation.hpp"
+#include "shaders/vegetation_shared.hlsl"
 #include "world.hpp"
 
 namespace worldgen {
@@ -12,9 +12,13 @@ namespace {
 constexpr Layers kDefaultLayers{world::kTransitionHeights, world::kTransitionDither, vegetation::TREE_MAX_GROUND};
 // Minecraft (engine y = vanilla y - 63): beaches and seabed sand to vanilla y 65, grass to ~130 (meadows, forests),
 // stone to ~168 (stony peaks, windswept slopes), snow above (frozen / jagged peaks).
-constexpr Layers kMinecraftLayers{{2, 67, 105}, {0.0f, 6.0f, 6.0f}, 60};
-static_assert(kMinecraftLayers.treeMaxGround < kMinecraftLayers.heights[1] - 6);
-static_assert(vegetation::TREE_MIN_GROUND > kMinecraftLayers.heights[0]);
+constexpr int32_t kMinecraftTreeMaxGround = 60; // TREE_MAX_GROUND_ACTIVE in chunk_compute_mc.slang
+constexpr Layers kMinecraftLayers{std::to_array(gpu::MC_TRANSITION_HEIGHTS), std::to_array(gpu::MC_TRANSITION_DITHER),
+                                  kMinecraftTreeMaxGround};
+static_assert(kMinecraftLayers.treeMaxGround <
+                  kMinecraftLayers.heights[1] - static_cast<int32_t>(kMinecraftLayers.dither[1]),
+              "trees must stay below the lowest dithered grass / stone boundary");
+static_assert(vegetation::TREE_MIN_GROUND > kMinecraftLayers.heights[0], "trees must stay off the beach layer");
 
 WorldType gType = WorldType::Default;
 std::int64_t gSeed = 0;
@@ -37,6 +41,7 @@ std::optional<WorldType> typeFromName(std::string_view name) {
 const Layers &layersOf(WorldType type) { return type == WorldType::Minecraft ? kMinecraftLayers : kDefaultLayers; }
 
 std::uint32_t saltOf(std::int64_t seed) {
+  // splitmix64 (Steele, Lea, Flood), then the high half folded onto the low.
   std::uint64_t z = static_cast<std::uint64_t>(seed) + 0x9e3779b97f4a7c15ull;
   z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ull;
   z = (z ^ (z >> 27u)) * 0x94d049bb133111ebull;

@@ -3,11 +3,20 @@
 // Minimal MD5 (RFC 1321), for Minecraft's noise seeding (mc_seed.cpp hashes short names). Not for security.
 
 #include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <string_view>
 
 namespace md5 {
+
+inline constexpr std::size_t kBlockBytes = 64;
+inline constexpr std::size_t kLengthBytes = 8; // the message length, in bits, ends the last block
+
+/** Little-endian 32-bit word at `bytes`. */
+inline std::uint32_t loadWord(const std::uint8_t *bytes) {
+  return bytes[0] | bytes[1] << 8 | bytes[2] << 16 | static_cast<std::uint32_t>(bytes[3]) << 24;
+}
 
 /** MD5 digest of `data`, 16 bytes. */
 inline std::array<std::uint8_t, 16> digest(std::string_view data) {
@@ -27,22 +36,22 @@ inline std::array<std::uint8_t, 16> digest(std::string_view data) {
 
   std::uint32_t h[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
   // Message + 0x80 + zero padding + 64-bit little-endian bit length, in 64-byte blocks.
-  const std::size_t paddedSize = ((data.size() + 8) / 64 + 1) * 64;
-  std::uint8_t block[64];
-  for (std::size_t offset = 0; offset < paddedSize; offset += 64) {
-    for (std::size_t i = 0; i < 64; ++i) {
+  const std::size_t paddedSize = ((data.size() + kLengthBytes) / kBlockBytes + 1) * kBlockBytes;
+  std::uint8_t block[kBlockBytes];
+  for (std::size_t offset = 0; offset < paddedSize; offset += kBlockBytes) {
+    for (std::size_t i = 0; i < kBlockBytes; ++i) {
       const std::size_t at = offset + i;
       block[i] = at < data.size() ? static_cast<std::uint8_t>(data[at]) : (at == data.size() ? 0x80u : 0u);
     }
-    if (offset + 64 == paddedSize) {
+    if (offset + kBlockBytes == paddedSize) {
       const std::uint64_t bits = static_cast<std::uint64_t>(data.size()) * 8u;
-      for (int i = 0; i < 8; ++i) {
-        block[56 + i] = static_cast<std::uint8_t>(bits >> (8 * i));
+      for (std::size_t i = 0; i < kLengthBytes; ++i) {
+        block[kBlockBytes - kLengthBytes + i] = static_cast<std::uint8_t>(bits >> (8 * i));
       }
     }
     std::uint32_t m[16];
     for (int i = 0; i < 16; ++i) {
-      m[i] = block[i * 4] | block[i * 4 + 1] << 8 | block[i * 4 + 2] << 16 | static_cast<std::uint32_t>(block[i * 4 + 3]) << 24;
+      m[i] = loadWord(&block[i * 4]);
     }
     std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
     for (std::uint32_t i = 0; i < 64; ++i) {
@@ -64,7 +73,7 @@ inline std::array<std::uint8_t, 16> digest(std::string_view data) {
       a = d;
       d = c;
       c = b;
-      b = b + ((sum << kShift[i]) | (sum >> (32 - kShift[i])));
+      b = b + std::rotl(sum, static_cast<int>(kShift[i]));
     }
     h[0] += a;
     h[1] += b;

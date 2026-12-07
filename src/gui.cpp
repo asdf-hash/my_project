@@ -8,6 +8,21 @@ namespace gui {
 
 namespace {
 
+constexpr int kFontGridCells = 16; // the font image is a 16 x 16 grid of glyphs
+constexpr int kFontGlyphs = kFontGridCells * kFontGridCells;
+constexpr std::uint8_t kSpaceAdvance = 4;
+constexpr int kItemSize = 16; // item and block icons, in GUI pixels
+constexpr double kScreenPixelsPerScale = 333.0; // window height per step of the automatic GUI scale
+constexpr std::uint32_t kAqua = 0xff55ffffu;
+
+// Vanilla Gui HUD layout, in GUI pixels.
+constexpr int kHotbarHalfWidth = 91;
+constexpr int kHotbarHeight = 22;
+constexpr int kHotbarSlotSpacing = 20;
+constexpr int kStatusIcons = 10; // hearts, and hunger icons
+constexpr int kStatusIconSpacing = 8;
+constexpr int kStatusRowHeight = 39; // hearts and hunger row, above the bottom
+
 constexpr std::string_view kSpriteNames[] = {
     // HUD
     "sprites/hud/hotbar",
@@ -72,10 +87,13 @@ constexpr std::string_view kSpriteNames[] = {
     "sprites/tooltip/frame",
 };
 
+bool isJsonSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+bool isDigit(char c) { return c >= '0' && c <= '9'; }
+
 /** Integer value after `"key":` in a JSON text, or `fallback`. */
 int jsonInt(std::string_view json, std::string_view key, int fallback) {
   const std::string quoted = "\"" + std::string(key) + "\"";
-  size_t at = json.find(quoted);
+  std::size_t at = json.find(quoted);
   if (at == std::string_view::npos) {
     return fallback;
   }
@@ -84,17 +102,36 @@ int jsonInt(std::string_view json, std::string_view key, int fallback) {
     return fallback;
   }
   ++at;
-  while (at < json.size() && (json[at] == ' ' || json[at] == '\t' || json[at] == '\n' || json[at] == '\r')) {
+  while (at < json.size() && isJsonSpace(json[at])) {
     ++at;
   }
   int value = 0;
   bool any = false;
-  while (at < json.size() && json[at] >= '0' && json[at] <= '9') {
+  while (at < json.size() && isDigit(json[at])) {
     value = value * 10 + (json[at] - '0');
     any = true;
     ++at;
   }
   return any ? value : fallback;
+}
+
+/**
+ * Width of the glyph in the cell at (cellX, cellY): one past its rightmost column with any alpha, 0 if empty.
+ *
+ * @param rgba Image pixels, 4 bytes each.
+ */
+int glyphWidth(const std::uint8_t *rgba, int width, int height, int cellX, int cellY, int cell) {
+  constexpr std::size_t kAlphaByte = 3;
+  for (int x = cell - 1; x >= 0; --x) {
+    for (int y = 0; y < cell && cellY + y < height; ++y) {
+      const std::size_t pixel = static_cast<std::size_t>(cellY + y) * static_cast<std::size_t>(width) +
+                                static_cast<std::size_t>(cellX + x);
+      if (rgba[pixel * 4u + kAlphaByte] != 0) {
+        return x + 1;
+      }
+    }
+  }
+  return 0;
 }
 
 } // namespace
@@ -126,24 +163,15 @@ const Sprite &Sprites::operator[](std::string_view name) const {
 Font Font::fromPixels(const std::uint8_t *rgba, int width, int height, std::uint32_t texture) {
   Font font;
   font.texture = texture;
-  font.cellSize = width / 16;
+  font.cellSize = width / kFontGridCells;
   const int cell = font.cellSize;
-  for (int c = 0; c < 256; ++c) {
-    const int cellX = (c % 16) * cell;
-    const int cellY = (c / 16) * cell;
-    int glyphWidth = 0;
-    for (int x = cell - 1; x >= 0 && glyphWidth == 0; --x) {
-      for (int y = 0; y < cell && cellY + y < height; ++y) {
-        if (rgba[(static_cast<size_t>(cellY + y) * static_cast<size_t>(width) + static_cast<size_t>(cellX + x)) * 4u +
-                 3u] != 0) {
-          glyphWidth = x + 1;
-          break;
-        }
-      }
-    }
-    font.advance[static_cast<size_t>(c)] = static_cast<std::uint8_t>(glyphWidth + 1);
+  for (int c = 0; c < kFontGlyphs; ++c) {
+    const int cellX = (c % kFontGridCells) * cell;
+    const int cellY = (c / kFontGridCells) * cell;
+    font.advance[static_cast<std::size_t>(c)] =
+        static_cast<std::uint8_t>(glyphWidth(rgba, width, height, cellX, cellY, cell) + 1);
   }
-  font.advance[' '] = 4;
+  font.advance[' '] = kSpaceAdvance;
   return font;
 }
 
@@ -155,7 +183,9 @@ int Font::width(std::string_view text) const {
   return total;
 }
 
-int guiScale(int screenHeight) { return std::max(1, static_cast<int>(std::lround(screenHeight / 333.0))); }
+int guiScale(int screenHeight) {
+  return std::max(1, static_cast<int>(std::lround(screenHeight / kScreenPixelsPerScale)));
+}
 
 void Batch::begin(int screenWidth, int screenHeight, int scale) {
   quadList.clear();
@@ -164,15 +194,18 @@ void Batch::begin(int screenWidth, int screenHeight, int scale) {
   guiHeight = (screenHeight + guiScaleFactor - 1) / guiScaleFactor;
 }
 
+glm::vec4 Batch::screenRect(int x, int y, int w, int h) const {
+  const auto s = static_cast<float>(guiScaleFactor);
+  return {static_cast<float>(x) * s, static_cast<float>(y) * s, static_cast<float>(w) * s, static_cast<float>(h) * s};
+}
+
 void Batch::emit(const Sprite &sprite, int x, int y, int w, int h, int u, int v, int sw, int sh, bool tile,
                  std::uint32_t color) {
   if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) {
     return;
   }
-  const auto s = static_cast<float>(guiScaleFactor);
   quadList.push_back(Quad{
-      .rect = {static_cast<float>(x) * s, static_cast<float>(y) * s, static_cast<float>(w) * s,
-               static_cast<float>(h) * s},
+      .rect = screenRect(x, y, w, h),
       .source = {static_cast<float>(u), static_cast<float>(v), static_cast<float>(sw), static_cast<float>(sh)},
       .extent = {static_cast<float>(tile ? w : sw), static_cast<float>(tile ? h : sh), 0.0f, 0.0f},
       .texture = sprite.texture,
@@ -229,9 +262,7 @@ void Batch::fill(int x0, int y0, int x1, int y1, std::uint32_t argb) {
   if (x1 <= x0 || y1 <= y0) {
     return;
   }
-  const auto s = static_cast<float>(guiScaleFactor);
-  quadList.push_back(Quad{.rect = {static_cast<float>(x0) * s, static_cast<float>(y0) * s,
-                                   static_cast<float>(x1 - x0) * s, static_cast<float>(y1 - y0) * s},
+  quadList.push_back(Quad{.rect = screenRect(x0, y0, x1 - x0, y1 - y0),
                           .source = {},
                           .extent = {},
                           .texture = 0,
@@ -244,8 +275,7 @@ void Batch::blockIcon(const BlockIcon &icon, int x, int y) {
   if (!icon.valid) {
     return;
   }
-  const auto s = static_cast<float>(guiScaleFactor);
-  quadList.push_back(Quad{.rect = {static_cast<float>(x) * s, static_cast<float>(y) * s, 16.0f * s, 16.0f * s},
+  quadList.push_back(Quad{.rect = screenRect(x, y, kItemSize, kItemSize),
                           .source = {},
                           .extent = {},
                           .texture = icon.top,
@@ -255,12 +285,14 @@ void Batch::blockIcon(const BlockIcon &icon, int x, int y) {
 }
 
 void Batch::emitGlyphs(const Font &font, std::string_view text, int x, int y, std::uint32_t color) {
-  const Sprite fontSprite{.texture = font.texture, .width = font.cellSize * 16, .height = font.cellSize * 16};
   const int cell = font.cellSize;
+  const Sprite fontSprite{
+      .texture = font.texture, .width = cell * kFontGridCells, .height = cell * kFontGridCells};
   for (const char ch : text) {
     const auto c = static_cast<unsigned char>(ch);
     if (c != ' ') {
-      emit(fontSprite, x, y, cell, cell, (c % 16) * cell, (c / 16) * cell, cell, cell, false, color);
+      emit(fontSprite, x, y, cell, cell, (c % kFontGridCells) * cell, (c / kFontGridCells) * cell, cell, cell, false,
+           color);
     }
     x += font.advance[c];
   }
@@ -270,7 +302,8 @@ int Batch::text(const Font &font, std::string_view text, int x, int y, std::uint
   if (shadow) {
     // Vanilla's shadow: a quarter of the color, one pixel down-right.
     const std::uint32_t shadowArgb = (argb & 0xff000000u) | ((argb & 0x00fcfcfcu) >> 2u);
-    emitGlyphs(font, text, x + 1, y + 1, packArgb(shadowArgb));
+    const int offset = static_cast<int>(kTextShadowOffset);
+    emitGlyphs(font, text, x + offset, y + offset, packArgb(shadowArgb));
   }
   emitGlyphs(font, text, x, y, packArgb(argb));
   return font.width(text);
@@ -286,6 +319,7 @@ void Batch::item(const Context &context, const ItemStack &stack, int x, int y) {
   }
   blockIcon(context.icons[stack.block], x, y);
   if (stack.count > 1) {
+    // Vanilla renderItemDecorations' offsets: right-aligned 2 px short of 19, baseline 6 + 3 below the slot top.
     const std::string count = std::to_string(stack.count);
     text(*context.font, count, x + 19 - 2 - context.font->width(count), y + 6 + 3, kWhite, true);
   }
@@ -296,17 +330,20 @@ void drawHud(Batch &batch, const Context &context, const HudState &state) {
   const int centerX = batch.width() / 2;
   const int bottom = batch.height();
   // Hotbar, selection frame and offhand (vanilla Gui.renderItemHotbar).
-  const int hotbarX = centerX - 91;
-  batch.sprite(sprites["sprites/hud/hotbar"], hotbarX, bottom - 22);
-  batch.sprite(sprites["sprites/hud/hotbar_selection"], hotbarX - 1 + state.selected * 20, bottom - 22 - 1);
+  const int hotbarX = centerX - kHotbarHalfWidth;
+  const int hotbarY = bottom - kHotbarHeight;
+  const int itemY = bottom - kItemSize - 3;
+  batch.sprite(sprites["sprites/hud/hotbar"], hotbarX, hotbarY);
+  batch.sprite(sprites["sprites/hud/hotbar_selection"], hotbarX - 1 + state.selected * kHotbarSlotSpacing,
+               hotbarY - 1);
   if (!state.offhand.empty()) {
     batch.sprite(sprites["sprites/hud/hotbar_offhand_left"], hotbarX - 29, bottom - 23);
   }
-  for (int slot = 0; slot < 9; ++slot) {
-    batch.item(context, state.hotbar[static_cast<size_t>(slot)], hotbarX + slot * 20 + 3, bottom - 16 - 3);
+  for (int slot = 0; slot < static_cast<int>(state.hotbar.size()); ++slot) {
+    batch.item(context, state.hotbar[static_cast<std::size_t>(slot)], hotbarX + slot * kHotbarSlotSpacing + 3, itemY);
   }
   if (!state.offhand.empty()) {
-    batch.item(context, state.offhand, hotbarX - 26, bottom - 16 - 3);
+    batch.item(context, state.offhand, hotbarX - 26, itemY);
   }
   if (!state.survivalLike) {
     return;
@@ -314,13 +351,13 @@ void drawHud(Batch &batch, const Context &context, const HudState &state) {
   // XP bar (no experience yet: background only).
   batch.sprite(sprites["sprites/hud/experience_bar_background"], hotbarX, bottom - 32 + 3);
   // Hearts (left) and hunger (right), row 39 above the bottom (vanilla Gui.renderPlayerHealth).
-  const int rowY = bottom - 39;
+  const int rowY = bottom - kStatusRowHeight;
   const Sprite &container =
       sprites[state.hurtFlash ? "sprites/hud/heart/container_blinking" : "sprites/hud/heart/container"];
-  for (int heart = 0; heart < 10; ++heart) {
-    const int x = hotbarX + heart * 8;
+  for (int heart = 0; heart < kStatusIcons; ++heart) {
+    const int x = hotbarX + heart * kStatusIconSpacing;
     batch.sprite(container, x, rowY);
-    const int points = heart * 2;
+    const int points = heart * 2; // half hearts before this one
     if (points + 1 < state.health) {
       batch.sprite(sprites["sprites/hud/heart/full"], x, rowY);
     } else if (points + 1 == state.health) {
@@ -328,9 +365,9 @@ void drawHud(Batch &batch, const Context &context, const HudState &state) {
     }
   }
   // Hunger: always full (no food yet), right to left.
-  const int rightX = centerX + 91;
-  for (int icon = 0; icon < 10; ++icon) {
-    const int x = rightX - icon * 8 - 9;
+  const int rightX = centerX + kHotbarHalfWidth;
+  for (int icon = 0; icon < kStatusIcons; ++icon) {
+    const int x = rightX - icon * kStatusIconSpacing - 9;
     batch.sprite(sprites["sprites/hud/food_empty"], x, rowY);
     batch.sprite(sprites["sprites/hud/food_full"], x, rowY);
   }
@@ -341,17 +378,20 @@ void drawGameModeSwitcher(Batch &batch, const Context &context, int selected, st
   const Sprites &sprites = *context.sprites;
   const int centerX = batch.width() / 2;
   const int centerY = batch.height() / 2;
-  batch.region(sprites["container/gamemode_switcher"], centerX - 62, centerY - 31 - 27, 0, 0, 125, 75);
-  batch.centeredText(*context.font, title, centerX, centerY - 31 - 20, kWhite);
+  constexpr int kPanelWidth = 125;
+  constexpr int kPanelHeight = 75;
   constexpr int kSlotSpacing = 31;
-  constexpr int kAllSlotsWidth = 4 * kSlotSpacing - 5;
-  for (int slot = 0; slot < 4; ++slot) {
-    const int x = centerX - kAllSlotsWidth / 2 + slot * kSlotSpacing;
-    const int y = centerY - 31;
-    batch.sprite(sprites["sprites/gamemode_switcher/slot"], x, y);
-    batch.item(context, ItemStack{.block = iconBlocks[static_cast<size_t>(slot)], .count = 1}, x + 5, y + 5);
+  const int slotY = centerY - 31;
+  batch.region(sprites["container/gamemode_switcher"], centerX - 62, slotY - 27, 0, 0, kPanelWidth, kPanelHeight);
+  batch.centeredText(*context.font, title, centerX, slotY - 20, kWhite);
+  const int slots = static_cast<int>(iconBlocks.size());
+  const int allSlotsWidth = slots * kSlotSpacing - 5;
+  for (int slot = 0; slot < slots; ++slot) {
+    const int x = centerX - allSlotsWidth / 2 + slot * kSlotSpacing;
+    batch.sprite(sprites["sprites/gamemode_switcher/slot"], x, slotY);
+    batch.item(context, ItemStack{.block = iconBlocks[static_cast<std::size_t>(slot)], .count = 1}, x + 5, slotY + 5);
     if (slot == selected) {
-      batch.sprite(sprites["sprites/gamemode_switcher/selection"], x, y);
+      batch.sprite(sprites["sprites/gamemode_switcher/selection"], x, slotY);
     }
   }
   // "[ F4 ] Next" with the key in aqua (vanilla debug.gamemodes.select_next).
@@ -359,7 +399,7 @@ void drawGameModeSwitcher(Batch &batch, const Context &context, int selected, st
   constexpr std::string_view rest = " Next";
   const Font &font = *context.font;
   const int x = centerX - (font.width(key) + font.width(rest)) / 2;
-  const int keyWidth = batch.text(font, key, x, centerY + 5, 0xff55ffffu, true);
+  const int keyWidth = batch.text(font, key, x, centerY + 5, kAqua, true);
   batch.text(font, rest, x + keyWidth, centerY + 5, kWhite, true);
 }
 

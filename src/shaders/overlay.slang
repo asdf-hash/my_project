@@ -1,18 +1,6 @@
-// Must match OVERLAY_LINES / OVERLAY_COLUMNS in renderer.cpp.
-static const uint OVERLAY_LINES = 4u;
-static const uint OVERLAY_COLUMNS = 28u;
-static const uint OVERLAY_TEXT_WORDS = OVERLAY_LINES * OVERLAY_COLUMNS / 4u;
-
 // Drawn into the swapchain image after TAA: debug text (top right) and the crosshair. Text arrives as glyph indices
 // in push constants and uses a built-in 5x7 bitmap font. The HUD and screens are gui.slang.
-
-// Matches OverlayParams in renderer.cpp.
-struct OverlayParams {
-  float2 screenSize;
-  float scale;                   // screen pixels per font pixel
-  uint columns;                  // longest line; shorter lines are left-padded with spaces by the renderer
-  uint text[OVERLAY_TEXT_WORDS]; // OVERLAY_LINES x OVERLAY_COLUMNS glyph indices, one byte each
-};
+#include "gpu_shared.hlsl"
 
 [[vk::push_constant]]
 ConstantBuffer<OverlayParams> params;
@@ -67,7 +55,9 @@ static const uint2 FONT[FONT_GLYPHS] = {
   uint2(0x02020408u, 0x00080402u), // ')'
 };
 
-static const float2 CELL = float2(6.0f, 9.0f); // 5x7 glyph + spacing, in font pixels
+static const uint GLYPH_WIDTH = 5u;            // font pixels; bit 4 of a row is the leftmost
+static const uint GLYPH_HEIGHT = 7u;
+static const float2 CELL = float2(6.0f, 9.0f); // glyph + spacing, in font pixels
 static const float PADDING = 3.0f;             // font pixels around the text
 static const float MARGIN = 8.0f;              // screen pixels from the window edge
 
@@ -97,12 +87,12 @@ uint glyphAt(uint line, uint column) {
 
 /** Whether FONT glyph `glyph` covers pixel `inCell` (x 0..4, y 0..6; anything else is unlit). */
 bool glyphLit(uint glyph, uint2 inCell) {
-  if (inCell.x >= 5u || inCell.y >= 7u) {
+  if (inCell.x >= GLYPH_WIDTH || inCell.y >= GLYPH_HEIGHT) {
     return false;
   }
   glyph = min(glyph, FONT_GLYPHS - 1u);
   const uint rowBits = ((inCell.y < 4u ? FONT[glyph].x : FONT[glyph].y) >> ((inCell.y & 3u) * 8u)) & 0x1fu;
-  return (rowBits >> (4u - inCell.x) & 1u) != 0u;
+  return (rowBits >> (GLYPH_WIDTH - 1u - inCell.x) & 1u) != 0u;
 }
 
 /** Text box: translucent background with white FONT glyphs. */
@@ -115,7 +105,7 @@ float4 overlayFragmentMain(float4 position: SV_Position) : SV_Target0 {
   }
   const uint2 cell = uint2(fontPixel / CELL);
   const uint2 inCell = uint2(fontPixel - float2(cell) * CELL);
-  if (cell.x >= params.columns || cell.y >= OVERLAY_LINES || inCell.x >= 5u || inCell.y >= 7u) {
+  if (cell.x >= params.columns || cell.y >= OVERLAY_LINES || inCell.x >= GLYPH_WIDTH || inCell.y >= GLYPH_HEIGHT) {
     return background;
   }
   return glyphLit(glyphAt(cell.y, cell.x), inCell) ? float4(1.0f, 1.0f, 1.0f, 1.0f) : background;

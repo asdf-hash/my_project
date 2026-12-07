@@ -2,6 +2,22 @@
 // Shared by the mesh shader and the vertex shader so both paths agree exactly.
 #pragma once
 
+#include "gpu_constants.hlsl"
+
+// DecodedQuad::lighting: corner AO (2 bits each) in 0-7, corner skylight (4 bits each, same order) in 8-23.
+static const uint LIGHTING_SKY_SHIFT = 8u;
+// DecodedQuad::material: block id 0-9, face direction 10-12, greedy length - 1 15-19 (a full-chunk run of 32 needs
+// all five bits), LOD 20-22, greedy width 23-26.
+static const uint MATERIAL_NORMAL_SHIFT = 10u;
+static const uint MATERIAL_LENGTH_SHIFT = 15u;
+static const uint MATERIAL_LOD_SHIFT = 20u;
+static const uint MATERIAL_WIDTH_SHIFT = 23u;
+static const uint MATERIAL_WIDTH_MASK = 0xfu;
+
+// Widths of the signed ChunkOffsets fields (CHUNK_OFFSET_XZ_MASK, CHUNK_OFFSET_Y_MASK).
+static const uint CHUNK_OFFSET_XZ_BITS = 24u;
+static const uint CHUNK_OFFSET_Y_BITS = 13u;
+
 struct DecodedQuad {
   float3 faceOrigin;
   float3 greedyAxis;
@@ -17,37 +33,47 @@ struct DecodedQuad {
   bool frontFacing;
 };
 
+/** Sign-extend the low `bits` bits of `field` (the bits above must be zero). */
+int32_t signExtend(uint field, uint bits) {
+  const int32_t unusedBits = 32 - int32_t(bits);
+  return (int32_t(field) << unusedBits) >> unusedBits;
+}
+
 /**
- * Unpack one quad into world-space face geometry, lighting and material bits.
+ * Unpack one quad into face geometry relative to `renderOrigin` (camera-relative rendering), lighting and material
+ * bits.
  *
  * @param packed QuadBuffer entry: x = position/normal/AO/length, y = block/light/width metadata.
  * @param chunkOffsetPacked ChunkOffsets entry: signed 24/24/13-bit chunk origin x/z/y with a 3-bit LOD on top, packed
  *        by cpuworld::packChunkOffset (CPU chunks) and writeQuad in chunk_compute.slang (GPU chunks).
- * @param cameraPosition World-space eye, for the front-facing test.
+ * @param cameraPosition Eye relative to renderOrigin, for the front-facing test.
+ * @param renderOrigin World block the geometry is placed relative to (SceneUniforms::renderOrigin).
  * @return the decoded quad.
  */
-DecodedQuad decodePackedQuad(uint2 packed, uint64_t chunkOffsetPacked, float3 cameraPosition) {
-  const int32_t chunkOffsetX = int32_t(int32_t(chunkOffsetPacked & 0xFFFFFFul) << 8) >> 8;
-  const int32_t chunkOffsetZ = int32_t(int32_t((chunkOffsetPacked >> 24u) & 0xFFFFFFul) << 8) >> 8;
-  const int32_t chunkY = int32_t(int32_t((chunkOffsetPacked >> 48u) & 0x1FFFul) << 19) >> 19;
-  const uint lod = uint(chunkOffsetPacked >> 61u);
+DecodedQuad decodePackedQuad(uint2 packed, uint64_t chunkOffsetPacked, float3 cameraPosition, int3 renderOrigin) {
+  const int32_t chunkOffsetX = signExtend(uint(chunkOffsetPacked) & CHUNK_OFFSET_XZ_MASK, CHUNK_OFFSET_XZ_BITS);
+  const int32_t chunkOffsetZ =
+      signExtend(uint(chunkOffsetPacked >> CHUNK_OFFSET_Z_SHIFT) & CHUNK_OFFSET_XZ_MASK, CHUNK_OFFSET_XZ_BITS);
+  const int32_t chunkY =
+      signExtend(uint(chunkOffsetPacked >> CHUNK_OFFSET_Y_SHIFT) & CHUNK_OFFSET_Y_MASK, CHUNK_OFFSET_Y_BITS);
+  const uint lod = uint(chunkOffsetPacked >> CHUNK_OFFSET_LOD_SHIFT);
   const float voxelScale = float(1u << lod);
-  const float chunkOffsetY = float(chunkY * 32) * voxelScale;
-  const uint3 subchunkPos = uint3(packed.x & 0x1fu, (packed.x >> 5u) & 0x1fu, (packed.x >> 10u) & 0x1fu);
-  const uint normalIndex = (packed.x >> 15u) & 0x7u;
-  const uint aoBits = (packed.x >> 18u) & 0xffu; // ambient occlusion, 2 bits per corner
+  // The chunk origin relative to renderOrigin, in integers: exact, and small before it becomes a float.
+  const int3 chunkOrigin = int3(chunkOffsetX, chunkY * int(CHUNK_SIZE) * int(1u << lod), chunkOffsetZ) - renderOrigin;
+  const uint3 subchunkPos = (packed.x >> uint3(QUAD_X_SHIFT, QUAD_Y_SHIFT, QUAD_Z_SHIFT)) & QUAD_CELL_MASK;
+  const uint normalIndex = (packed.x >> QUAD_NORMAL_SHIFT) & QUAD_NORMAL_MASK;
+  const uint aoBits = (packed.x >> QUAD_AO_SHIFT) & QUAD_AO_MASK; // ambient occlusion, 2 bits per corner
   const uint metadata = packed.y;
-  const uint blockType = metadata & 0x3ffu;
-  // Metadata bits 26-28: merged width - 1, across the greedy length (see writeQuad in chunk_compute.slang).
-  const uint greedyWidth = ((metadata >> 26u) & 0x7u) + 1u;
-  const uint encodedLength = (packed.x >> 26u) & 0x1fu;
+  const uint blockType = metadata & QUAD_BLOCK_MASK;
+  // Merged width - 1, across the greedy length (see writeQuad in chunk_compute.slang).
+  const uint greedyWidth = ((metadata >> QUAD_WIDTH_SHIFT) & QUAD_WIDTH_MASK) + 1u;
+  const uint encodedLength = (packed.x >> QUAD_LENGTH_SHIFT) & QUAD_LENGTH_MASK;
   const uint greedyLength = encodedLength + 1u;
   const uint faceAxis = normalIndex >> 1u;
   const uint faceSign = normalIndex & 1u;
   const bool xFacing = faceAxis == 0u;
 
-  const float3 blockPos =
-      float3(subchunkPos) * voxelScale + float3(float(chunkOffsetX), chunkOffsetY, float(chunkOffsetZ));
+  const float3 blockPos = float3(subchunkPos) * voxelScale + float3(chunkOrigin);
   const float positiveFace = float(1u - faceSign);
   const float3 faceOrigin =
       blockPos + float3(faceAxis == 0u ? positiveFace * voxelScale : 0.0f,
@@ -68,11 +94,12 @@ DecodedQuad decodePackedQuad(uint2 packed, uint64_t chunkOffsetPacked, float3 ca
                                  : float2(float(greedyWidth), float(greedyLength));
   quad.voxelScale = voxelScale;
   quad.normalIndex = normalIndex;
-  quad.lighting = aoBits | (((metadata >> 10u) & 0xffffu) << 8u); // corner skylight, 4 bits per corner
+  quad.lighting = aoBits | (((metadata >> QUAD_LIGHT_SHIFT) & QUAD_LIGHT_MASK) << LIGHTING_SKY_SHIFT);
   // Chunk origins are multiples of 32 cells, so the shifts are exact (and floor for negative coordinates).
-  quad.baseCell = int3(subchunkPos) + int3(chunkOffsetX >> int(lod), chunkY * 32, chunkOffsetZ >> int(lod));
-  // Bits 15-19 hold length - 1: a full-chunk run (32) would spill into the LOD bits.
-  quad.material = blockType | (normalIndex << 10u) | (encodedLength << 15u) | (lod << 20u) | (greedyWidth << 23u);
+  quad.baseCell =
+      int3(subchunkPos) + int3(chunkOffsetX >> int(lod), chunkY * int(CHUNK_SIZE), chunkOffsetZ >> int(lod));
+  quad.material = blockType | (normalIndex << MATERIAL_NORMAL_SHIFT) | (encodedLength << MATERIAL_LENGTH_SHIFT) |
+                  (lod << MATERIAL_LOD_SHIFT) | (greedyWidth << MATERIAL_WIDTH_SHIFT);
   quad.frontFacing = (faceSign == 0u ? cameraToPlane : -cameraToPlane) > 0.0f;
   return quad;
 }

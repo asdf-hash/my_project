@@ -12,11 +12,27 @@
 Texture2D<float> Hzb;
 
 groupshared TaskPayload taskPayload;
-groupshared uint laneRunCount[CLUSTERS_PER_TASK];
-groupshared uint laneMeshletCount[CLUSTERS_PER_TASK];
+groupshared uint waveRunTotals[CLUSTERS_PER_TASK];
+groupshared uint waveMeshletTotals[CLUSTERS_PER_TASK];
+
+/** Corner `index` (0-7) of a box: bit 0 picks max x, bit 1 max y, bit 2 max z. */
+float3 boxCorner(float3 boundsMin, float3 boundsMax, uint index) {
+  return float3((index & 1u) != 0u ? boundsMax.x : boundsMin.x, (index & 2u) != 0u ? boundsMax.y : boundsMin.y,
+                (index & 4u) != 0u ? boundsMax.z : boundsMin.z);
+}
+
+/** Meshlets needed for a run of `quads` quads (QUADS_PER_MESHLET each, the last one partial). */
+uint meshletsForQuads(uint quads) {
+  return (quads + QUADS_PER_MESHLET - 1u) / QUADS_PER_MESHLET;
+}
+
+// Side planes sit this share of the half-screen beyond the screen edges for culling. Without it, clusters were dropped
+// at the right screen edge at single view angles (a tenth of a degree wide; root cause not found).
+static const float FRUSTUM_SIDE_MARGIN = 0.01f;
 
 /**
- * Conservative frustum test against ubo.cullMvp (reverse-Z: near at z = w, far at 0).
+ * Conservative frustum test against ubo.cullMvp (reverse-Z: near at z = w, far at 0), its side planes widened by
+ * FRUSTUM_SIDE_MARGIN.
  *
  * @return true only when all 8 box corners are outside the same clip plane.
  */
@@ -24,13 +40,13 @@ bool boxOutsideFrustum(float3 boundsMin, float3 boundsMax) {
   bool allLeft = true, allRight = true, allBelow = true, allAbove = true, allNear = true, allFar = true;
   [unroll]
   for (uint i = 0u; i < 8u; ++i) {
-    const float3 corner = float3((i & 1u) != 0u ? boundsMax.x : boundsMin.x, (i & 2u) != 0u ? boundsMax.y : boundsMin.y,
-                                 (i & 4u) != 0u ? boundsMax.z : boundsMin.z);
-    const float4 c = mul(ubo.cullMvp, float4(corner, 1.0));
-    allLeft = allLeft && c.x < -c.w;
-    allRight = allRight && c.x > c.w;
-    allBelow = allBelow && c.y < -c.w;
-    allAbove = allAbove && c.y > c.w;
+    const float4 c = mul(ubo.cullMvp, float4(boxCorner(boundsMin, boundsMax, i), 1.0));
+    // abs: corners behind the camera (w < 0) must not get a tighter plane.
+    const float sideEdge = c.w + abs(c.w) * FRUSTUM_SIDE_MARGIN;
+    allLeft = allLeft && c.x < -sideEdge;
+    allRight = allRight && c.x > sideEdge;
+    allBelow = allBelow && c.y < -sideEdge;
+    allAbove = allAbove && c.y > sideEdge;
     allNear = allNear && c.z > c.w;
     allFar = allFar && c.z < 0.0f;
   }
@@ -52,9 +68,7 @@ bool boxOccluded(float3 boundsMin, float3 boundsMax) {
   float nearestDepth = 0.0f; // reverse-Z: nearer is larger
   [unroll]
   for (uint i = 0u; i < 8u; ++i) {
-    const float3 corner = float3((i & 1u) != 0u ? boundsMax.x : boundsMin.x, (i & 2u) != 0u ? boundsMax.y : boundsMin.y,
-                                 (i & 4u) != 0u ? boundsMax.z : boundsMin.z);
-    const float4 c = mul(ubo.cullPreviousMvp, float4(corner, 1.0));
+    const float4 c = mul(ubo.cullPreviousMvp, float4(boxCorner(boundsMin, boundsMax, i), 1.0));
     if (c.w <= 0.1f) {
       return false;
     }
@@ -96,7 +110,7 @@ bool boxOccluded(float3 boundsMin, float3 boundsMax) {
 [numthreads(CLUSTERS_PER_TASK, 1, 1)]
 void taskMain(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadID) {
   const uint lane = groupThreadID.x;
-  const uint drawCluster = (groupID.x + groupID.y * 65535u) * CLUSTERS_PER_TASK + lane;
+  const uint drawCluster = (groupID.x + groupID.y * GROUP_LIMIT) * CLUSTERS_PER_TASK + lane;
   const uint clusterIndex = drawParams.clusterBase + drawCluster;
 
   // Per run: first quad and quad count, 0 when the run is culled. Indexed only with compile-time constants.
@@ -137,7 +151,7 @@ void taskMain(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadID) 
   [unroll]
   for (uint d = 0u; d < RUNS_PER_CLUSTER; ++d) {
     runs += runQuads[d] != 0u ? 1u : 0u;
-    meshlets += (runQuads[d] + QUADS_PER_MESHLET - 1u) / QUADS_PER_MESHLET;
+    meshlets += meshletsForQuads(runQuads[d]);
   }
 
   // Prefix within each wave, then combine the small number of wave totals for the group-wide offsets.
@@ -149,8 +163,8 @@ void taskMain(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadID) 
   const uint waveRunTotal = WaveActiveSum(runs);
   const uint waveMeshletTotal = WaveActiveSum(meshlets);
   if (WaveIsFirstLane()) {
-    laneRunCount[waveIndex] = waveRunTotal;
-    laneMeshletCount[waveIndex] = waveMeshletTotal;
+    waveRunTotals[waveIndex] = waveRunTotal;
+    waveMeshletTotals[waveIndex] = waveMeshletTotal;
   }
   GroupMemoryBarrierWithGroupSync();
   uint runSlot = waveRunPrefix;
@@ -158,8 +172,8 @@ void taskMain(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadID) 
   uint totalRuns = 0u;
   uint totalMeshlets = 0u;
   for (uint wave = 0u; wave < waveCount; ++wave) {
-    const uint waveRuns = laneRunCount[wave];
-    const uint waveMeshlets = laneMeshletCount[wave];
+    const uint waveRuns = waveRunTotals[wave];
+    const uint waveMeshlets = waveMeshletTotals[wave];
     totalRuns += waveRuns;
     totalMeshlets += waveMeshlets;
     if (wave < waveIndex) {
@@ -173,7 +187,7 @@ void taskMain(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadID) 
       taskPayload.firstQuad[runSlot] = runFirst[d];
       taskPayload.quadCount[runSlot] = runQuads[d];
       taskPayload.firstMeshlet[runSlot] = meshletBase;
-      meshletBase += (runQuads[d] + QUADS_PER_MESHLET - 1u) / QUADS_PER_MESHLET;
+      meshletBase += meshletsForQuads(runQuads[d]);
       ++runSlot;
     }
   }

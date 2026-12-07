@@ -1,3 +1,11 @@
+// Temporal anti-aliasing resolve: a fullscreen pass over the scene color, blending in last frame's reprojected result.
+#include "gpu_shared.hlsl"
+
+// Luma sharpening against the 3x3 neighborhood mean, offsetting the history blend's blur.
+static const float SHARPEN_STRENGTH = 0.15f;
+// Weight of the clamped history in the output.
+static const float HISTORY_WEIGHT = 0.75f;
+
 struct TaaInput {
   float4 pos : SV_Position; // the fragment stage derives its uv from this
 };
@@ -15,13 +23,6 @@ Texture2D<float4> HistoryColor;
 Texture2D<float4> MotionVectors;
 [[vk::binding(3, 0)]]
 SamplerState taaSampler;
-
-// Matches TaaParams in renderer.cpp.
-struct TaaParams {
-  float2 inverseRenderSize;
-  uint historyValid; // bit 0: history usable; bit 1: TAA enabled (TAA_ENABLED)
-  float depthRejectionThreshold;
-};
 
 [[vk::push_constant]]
 ConstantBuffer<TaaParams> taaParams;
@@ -41,9 +42,7 @@ float3 fromYCoCg(float3 color) {
 /** Fullscreen triangle from three vertex IDs, no vertex buffer. */
 [shader("vertex")]
 void taaVertexMain(uint vertexId : SV_VertexID, out TaaInput output) {
-  const float2 uv = vertexId == 0u ? float2(0.0f, 0.0f)
-                     : vertexId == 1u ? float2(2.0f, 0.0f)
-                                      : float2(0.0f, 2.0f);
+  const float2 uv = vertexId == 0u ? float2(0.0f, 0.0f) : (vertexId == 1u ? float2(2.0f, 0.0f) : float2(0.0f, 2.0f));
   output.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
 }
 
@@ -61,7 +60,7 @@ TaaOutput taaFragmentMain(TaaInput input) {
   const float2 historyUv = uv + motion.xy;
 
   float3 outputColor = current.rgb;
-  if ((taaParams.historyValid & 2u) != 0u) {
+  if ((taaParams.historyValid & TAA_FLAG_ENABLED) != 0u) {
     const float3 currentYCoCg = toYCoCg(current.rgb);
     float3 neighborhoodMin = float3(1.0e20f, 1.0e20f, 1.0e20f);
     float3 neighborhoodMax = float3(-1.0e20f, -1.0e20f, -1.0e20f);
@@ -82,17 +81,17 @@ TaaOutput taaFragmentMain(TaaInput input) {
     }
     neighborhoodMean /= 9.0f;
 
-    const float sharpenedLuma =
-        currentYCoCg.x + 0.15f * (currentYCoCg.x - neighborhoodMean.x);
+    const float sharpenedLuma = currentYCoCg.x + SHARPEN_STRENGTH * (currentYCoCg.x - neighborhoodMean.x);
     outputColor = fromYCoCg(float3(sharpenedLuma, currentYCoCg.yz));
-    const bool validHistory = (taaParams.historyValid & 1u) != 0u && all(historyUv >= 0.0f) && all(historyUv < 1.0f);
+    const bool historyOnScreen = all(historyUv >= 0.0f) && all(historyUv < 1.0f);
+    const bool validHistory = (taaParams.historyValid & TAA_FLAG_HISTORY_VALID) != 0u && historyOnScreen;
     if (validHistory) {
       const uint2 historyPixel = uint2(historyUv / taaParams.inverseRenderSize);
       const float historyDepth = HistoryColor.Load(int3(historyPixel, 0)).a;
       if (abs(historyDepth - motion.z) <= taaParams.depthRejectionThreshold) {
         const float3 history = toYCoCg(HistoryColor.SampleLevel(taaSampler, historyUv, 0.0f).rgb);
         const float3 clampedHistory = clamp(history, neighborhoodMin, neighborhoodMax);
-        outputColor = lerp(outputColor, fromYCoCg(clampedHistory), 0.75f);
+        outputColor = lerp(outputColor, fromYCoCg(clampedHistory), HISTORY_WEIGHT);
       }
     }
   }

@@ -13,13 +13,14 @@
 namespace cpuworld {
 
 inline constexpr uint32_t kMaxLight = 15;
+inline constexpr uint32_t kLightBits = 4; // bits of a level, 0..kMaxLight
 
 // Skylight levels over a chunk's padded 34x34x34 cells (chunk-local -1..32 on each axis).
 struct ChunkLight {
   // Every non-opaque padded cell sees open sky: all levels are kMaxLight and `planes` is not written.
   bool allLit = true;
   // Bit-sliced levels: bit k of a cell's level is bit (y + 1) of planes[k][(z + 1) * kPad + (x + 1)].
-  std::array<std::array<uint64_t, kPad * kPad>, 4> planes;
+  std::array<std::array<uint64_t, kPad * kPad>, kLightBits> planes;
 
   /** Skylight level 0..15 of chunk-local padded cell (x, y, z); opaque cells read 0. */
   uint32_t level(int32_t x, int32_t y, int32_t z) const {
@@ -28,7 +29,7 @@ struct ChunkLight {
     }
     const size_t i = static_cast<size_t>((z + 1) * kPad + (x + 1));
     uint32_t result = 0;
-    for (uint32_t k = 0; k < 4; ++k) {
+    for (uint32_t k = 0; k < kLightBits; ++k) {
       result |= static_cast<uint32_t>((planes[k][i] >> (y + 1)) & 1u) << k;
     }
     return result;

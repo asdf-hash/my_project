@@ -22,9 +22,9 @@ constexpr FaceMask kAllFaces = 0b111111u;
  */
 std::optional<FaceMask> parseFaceSelector(std::string_view selector) {
   static constexpr std::pair<std::string_view, FaceMask> selectors[] = {
-      {"all", kAllFaces},       {"side", 0b110011u},      {"top", 1u << 2},         {"bottom", 1u << 3},
-      {"positive_x", 1u << 0},  {"negative_x", 1u << 1},  {"positive_y", 1u << 2},  {"negative_y", 1u << 3},
-      {"positive_z", 1u << 4},  {"negative_z", 1u << 5},
+      {"all", kAllFaces},      {"side", 0b110011u},     {"top", 1u << 2},        {"bottom", 1u << 3},
+      {"positive_x", 1u << 0}, {"negative_x", 1u << 1}, {"positive_y", 1u << 2}, {"negative_y", 1u << 3},
+      {"positive_z", 1u << 4}, {"negative_z", 1u << 5},
   };
   for (const auto &[name, mask] : selectors) {
     if (name == selector) {
@@ -32,6 +32,19 @@ std::optional<FaceMask> parseFaceSelector(std::string_view selector) {
     }
   }
   return std::nullopt;
+}
+
+/**
+ * Map a `lod_<face selector>` key (lod_all, lod_side, ...) to its face mask.
+ *
+ * @return the mask, or std::nullopt for any other key.
+ */
+std::optional<FaceMask> parseLodFaceSelector(std::string_view key) {
+  constexpr std::string_view prefix = "lod_";
+  if (!key.starts_with(prefix)) {
+    return std::nullopt;
+  }
+  return parseFaceSelector(key.substr(prefix.size()));
 }
 
 /** Strip leading and trailing whitespace. */
@@ -42,6 +55,28 @@ std::string_view trim(std::string_view value) {
   }
   const auto last = value.find_last_not_of(" \t\r\n");
   return value.substr(first, last - first + 1);
+}
+
+/** Remove one pair of surrounding double quotes, if present. */
+std::string_view unquote(std::string_view text) {
+  if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+    return text.substr(1, text.size() - 2);
+  }
+  return text;
+}
+
+/** Default display name of a block: its words title-cased ("oak_log" -> "Oak Log"). */
+std::string titleCase(std::string_view name) {
+  std::string display(name);
+  for (std::size_t i = 0; i < display.size(); ++i) {
+    if (display[i] == '_') {
+      display[i] = ' ';
+    }
+    if (i == 0 || display[i - 1] == ' ') {
+      display[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(display[i])));
+    }
+  }
+  return display;
 }
 
 /** Split on spaces / tabs, dropping empty words. */
@@ -91,7 +126,13 @@ public:
     if (registry_.blocks.empty()) {
       throw std::runtime_error("no blocks defined in " + path_);
     }
-    // `drops` may name a block defined later in the file.
+    resolveDrops();
+    return std::move(registry_);
+  }
+
+private:
+  /** Turn each block's `drops` name into Block::dropId (`drops` may name a block defined later in the file). */
+  void resolveDrops() {
     for (std::size_t i = 0; i < registry_.blocks.size(); ++i) {
       Block &block = registry_.blocks[i];
       const std::string &drops = dropNames_[i];
@@ -107,10 +148,8 @@ public:
         block.dropId = it->id;
       }
     }
-    return std::move(registry_);
   }
 
-private:
   /** Throw a std::runtime_error prefixed with the current file:line. */
   [[noreturn]] void fail(const std::string &message) const {
     throw std::runtime_error(path_ + ":" + std::to_string(lineNumber_) + ": " + message);
@@ -133,18 +172,7 @@ private:
     if (std::ranges::any_of(registry_.blocks, [&](const Block &block) { return block.name == name; })) {
       fail("duplicate block '" + name + "'");
     }
-    registry_.blocks.push_back({.name = name});
-    // Default display name: words title-cased ("oak_log" -> "Oak Log").
-    std::string display = name;
-    for (std::size_t i = 0; i < display.size(); ++i) {
-      if (display[i] == '_') {
-        display[i] = ' ';
-      }
-      if (i == 0 || display[i - 1] == ' ') {
-        display[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(display[i])));
-      }
-    }
-    registry_.blocks.back().displayName = display;
+    registry_.blocks.push_back({.name = name, .displayName = titleCase(name)});
     dropNames_.emplace_back();
     definedFaces_ = 0;
     hasLodTint_ = false;
@@ -175,12 +203,10 @@ private:
       throw blockError("block '" + block.name + "' is a fluid, so it must set opaque = false");
     }
     if (definedFaces_ != kAllFaces) {
-      throw std::runtime_error(path_ + ":" + std::to_string(blockLine_) + ": block '" + block.name +
-                               "' must give every face a texture (use all/side/top/bottom)");
+      throw blockError("block '" + block.name + "' must give every face a texture (use all/side/top/bottom)");
     }
     if (hasLodTint_ && std::ranges::none_of(block.faces, [](const Face &face) { return face.hasLodTexture; })) {
-      throw std::runtime_error(path_ + ":" + std::to_string(blockLine_) + ": block '" + block.name +
-                               "' sets lod_tint without any lod_<face> texture");
+      throw blockError("block '" + block.name + "' sets lod_tint without any lod_<face> texture");
     }
   }
 
@@ -208,9 +234,9 @@ private:
       const std::uint32_t texture = textureIndex(value);
       forEachFace(*faces, block, [&](Face &face) { face.texture = texture; });
       definedFaces_ |= *faces;
-    } else if (key.starts_with("lod_") && parseFaceSelector(key.substr(4))) {
+    } else if (const auto lodFaces = parseLodFaceSelector(key)) {
       const std::uint32_t texture = textureIndex(value);
-      forEachFace(*parseFaceSelector(key.substr(4)), block, [&](Face &face) {
+      forEachFace(*lodFaces, block, [&](Face &face) {
         face.lodTexture = texture;
         face.hasLodTexture = true;
       });
@@ -218,33 +244,18 @@ private:
       parseColor(key, value, block.lodTint);
       hasLodTint_ = true;
     } else if (key == "frame_time") {
-      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), block.frameTime);
-      if (error != std::errc{} || end != value.data() + value.size() || !(block.frameTime > 0.0f)) {
-        fail("frame_time expects a positive number of seconds");
-      }
+      block.frameTime = parseNumber(
+          value, [](float seconds) { return seconds > 0.0f; }, "frame_time expects a positive number of seconds");
     } else if (key == "hardness") {
-      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), block.hardness);
-      if (error != std::errc{} || end != value.data() + value.size() || !(block.hardness >= 0.0f)) {
-        fail("hardness expects a non-negative number");
-      }
+      block.hardness =
+          parseNumber(value, [](float hardness) { return hardness >= 0.0f; }, "hardness expects a non-negative number");
     } else if (key == "requires_tool") {
-      if (value == "true") {
-        block.requiresTool = true;
-      } else if (value == "false") {
-        block.requiresTool = false;
-      } else {
-        fail("requires_tool expects true or false");
-      }
+      block.requiresTool = parseBool(key, value);
     } else if (key == "density") {
-      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), block.density);
-      if (error != std::errc{} || end != value.data() + value.size() || !(block.density > 0.0f)) {
-        fail("density expects a positive number (kg/m^3)");
-      }
+      block.density = parseNumber(
+          value, [](float density) { return density > 0.0f; }, "density expects a positive number (kg/m^3)");
     } else if (key == "display_name") {
-      std::string_view text = value;
-      if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
-        text = text.substr(1, text.size() - 2);
-      }
+      const std::string_view text = unquote(value);
       if (text.empty()) {
         fail("display_name expects a name");
       }
@@ -255,14 +266,8 @@ private:
       }
       block.category = std::string(value);
     } else if (key == "creative") {
-      if (value != "true" && value != "false") {
-        fail("creative expects true or false");
-      }
-      block.creative = value == "true";
+      block.creative = parseBool(key, value);
     } else if (key == "drops") {
-      if (value.empty()) {
-        fail("drops expects a block name or none");
-      }
       dropNames_.back() = std::string(value);
     } else if (key == "far_tint") {
       parseColor(key, value, block.farTint);
@@ -277,13 +282,7 @@ private:
         fail("fluid expects none or ocean");
       }
     } else if (key == "opaque") {
-      if (value == "true") {
-        block.opaque = true;
-      } else if (value == "false") {
-        block.opaque = false;
-      } else {
-        fail("opaque expects true or false");
-      }
+      block.opaque = parseBool(key, value);
     } else if (key == "random_rotation") {
       for (const std::string_view word : splitWords(value)) {
         const auto wordFaces = parseFaceSelector(word);
@@ -295,6 +294,33 @@ private:
     } else {
       fail("unknown key '" + std::string(key) + "'");
     }
+  }
+
+  /**
+   * Parse a number that must make up the whole value.
+   *
+   * @param valid Range check on the parsed number (comparisons are false for NaN, so it rejects "nan").
+   * @param message Error reported when the value is not a number or fails `valid`.
+   */
+  template <typename Valid> float parseNumber(std::string_view value, Valid valid, const std::string &message) const {
+    float number = 0.0f;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
+    if (error != std::errc{} || end != value.data() + value.size() || !valid(number)) {
+      fail(message);
+    }
+    return number;
+  }
+
+  /**
+   * Parse `true` or `false`.
+   *
+   * @param key Property name, for error messages.
+   */
+  bool parseBool(std::string_view key, std::string_view value) const {
+    if (value != "true" && value != "false") {
+      fail(std::string(key) + " expects true or false");
+    }
+    return value == "true";
   }
 
   /**

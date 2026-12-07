@@ -1,29 +1,27 @@
 #pragma once
 
 // CPU-side terrain for the columns within world::kCpuChunkRadius of the player: generated and meshed on worker
-// threads, kept in RAM for collision, handed to the renderer as packed quads. The GPU clipmap leaves them out.
+// threads (column_jobs.hpp), kept in RAM for collision and edits, handed to the renderer as packed quads. The GPU
+// clipmap leaves them out.
 //
 // Hand-over without holes: the clipmap only learns a center once readyCenter() reports it, and columns stay loaded
 // while in the desired, ready or applied square, so CPU and GPU coverage always overlap during a switch.
 
+#include "column_jobs.hpp"
 #include "cpu_chunk.hpp"
+#include "ocean_flow.hpp"
 #include "world_save.hpp"
 
 #include <array>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace cpuworld {
-
-using ChunkXZ = std::array<int32_t, 2>; // chunk column (x, z), in chunks
 
 /**
  * Block ids of chunk `chunkY` of a column: its stored voxels, or what generation fills an unstored chunk with.
@@ -49,16 +47,18 @@ std::shared_ptr<Column> generateSavedColumn(int32_t cx, int32_t cz, const Terrai
  */
 std::shared_ptr<Column> generateColumn(int32_t cx, int32_t cz, const TerrainBlockIds &ids);
 
-// A column's meshes became available, or (removed) it was unloaded. partial: only the listed chunks were remeshed
-// after an edit; they replace the chunks with the same cy and the rest stay.
+// What happened to a column's meshes.
 struct ColumnMeshEvent {
+  enum class Kind {
+    Loaded,   // the column arrived: `chunks` are all its meshes
+    Remeshed, // an edit: `chunks` replace the chunks with the same cy, the rest stay
+    Removed,  // the column unloaded
+  };
   int32_t cx = 0;
   int32_t cz = 0;
-  bool removed = false;
-  bool partial = false;
+  Kind kind = Kind::Loaded;
   std::vector<ChunkMesh> chunks;
 };
-
 
 struct BlockHit {
   BlockXYZ block{};  // the solid block hit
@@ -68,7 +68,6 @@ struct BlockHit {
 class CpuWorld {
 public:
   explicit CpuWorld(const TerrainBlockIds &ids, unsigned workerCount = 0);
-  ~CpuWorld();
   CpuWorld(const CpuWorld &) = delete;
   CpuWorld &operator=(const CpuWorld &) = delete;
 
@@ -111,7 +110,7 @@ public:
                                   float maxDistance) const;
   /**
    * Turn a collidable block of a loaded column into air and remesh the touched chunks (partial events in
-   * takeMeshEvents). Main thread. Edits are not saved: an unloaded column regenerates unedited.
+   * takeMeshEvents). Main thread.
    *
    * @return false if the cell isn't collidable or its column isn't loaded.
    */
@@ -131,15 +130,12 @@ public:
    */
   size_t fillBox(const BlockXYZ &min, const BlockXYZ &max, uint16_t id);
   /**
-   * Every kOceanFlowSeconds, flood ocean one block into adjacent air cells below sea level (edited cells, then their
-   * air neighbors), remeshing once per step. A cell over air floods the cell right below it instead and fills on
-   * a later step. Main thread, once per frame.
+   * Every OceanFlow::kStepSeconds, flood ocean one block into adjacent air cells below sea level (ocean_flow.hpp),
+   * remeshing once per step. Main thread, once per frame.
    *
    * @param now Current time, in seconds.
    */
   void tickFluids(double now);
-  static constexpr double kOceanFlowSeconds = 0.25;
-  static constexpr size_t kOceanFlowCellsPerStep = 4096;
   /**
    * Save edited columns through `store`: when they unload, and on saveLoaded(). Saved columns replace freshly
    * generated ones when they load again. Set before the first update(); null disables saving.
@@ -154,7 +150,7 @@ public:
   bool columnLoaded(int32_t cx, int32_t cz) const;
   /** Loaded column, or null. Main thread. Edits replace the column, so don't keep the pointer across them. */
   std::shared_ptr<const Column> column(int32_t cx, int32_t cz) const {
-    const auto it = columns_.find(key(cx, cz));
+    const auto it = columns_.find(columnKey(cx, cz));
     return it != columns_.end() ? it->second : nullptr;
   }
   /** Every column of the square around `center` is loaded (its meshes are queued in takeMeshEvents()). */
@@ -171,33 +167,33 @@ public:
   }
 
 private:
-  /** Map key of a chunk column: cx in the high 32 bits, cz in the low. */
-  static uint64_t key(int32_t cx, int32_t cz) {
-    return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32u) | static_cast<uint32_t>(cz);
-  }
   /** Whether any desired, ready or pinned square contains chunk column (cx, cz). */
   bool retained(int32_t cx, int32_t cz) const;
-  /** Worker loop: generate and mesh queued columns until stop is requested. */
-  void workerMain(std::stop_token stop);
+  /** Worker side of column jobs: generate column `xz` and apply its saved edits. */
+  SourcedColumn sourceColumn(ChunkXZ xz) const;
+
+  // update() steps, in order.
+  /** Install the columns the workers finished, then remesh what their arrival changed. */
+  void installBuiltColumns();
+  /** Columns that just arrived: remesh edited neighbors that meshed against them before they were loaded. */
+  void refreshArrived(const std::vector<ChunkXZ> &arrived);
+  /** Unload (and save, when edited) the columns no square retains. */
+  void unloadUnretained();
+  /** Queue the desired square's missing columns, nearest first. */
+  void requeueMissing(ChunkXZ desiredCenter);
+  /** Move readyCenter() to the desired square once loaded, or to the loaded square nearest it on the way. */
+  void advanceReadyCenter(ChunkXZ desiredCenter);
 
   // One batch of main-thread edits. Loaded columns are const and shared with the workers, so a column is copied on
   // its first change and the copies replace the originals in publish().
   struct EditBatch {
     std::unordered_map<uint64_t, std::shared_ptr<Column>> copies;
-    std::vector<std::array<int32_t, 3>> dirtyChunks; // cx, cz, cy (sorted by column in publish); may repeat
+    std::vector<ChunkXYZ> dirtyChunks; // may repeat; sorted in publish
   };
   /** Column (cx, cz) as the batch sees it (its copy if edited), or null if not loaded. */
   const Column *loadedColumn(int32_t cx, int32_t cz, const EditBatch &batch) const;
   /** The batch's copy of loaded column (cx, cz), made on first use. */
   Column &editableColumn(int32_t cx, int32_t cz, EditBatch &batch);
-  /**
-   * Set a cell's block and update its chunk's solid / ocean masks and non-opaque count, materializing the chunk.
-   *
-   * @param lx Column-local x.
-   * @param y World block y.
-   * @param lz Column-local z.
-   */
-  void setCell(Column &column, int32_t lx, int32_t y, int32_t lz, uint16_t id) const;
   /** One-cell edit batch: copy the column, set the cell, remesh what reads it. */
   void editCell(int32_t x, int32_t y, int32_t z, uint16_t id);
   /**
@@ -207,47 +203,55 @@ private:
   void touchCell(int32_t x, int32_t y, int32_t z, EditBatch &batch);
   /**
    * After an opacity change in column (x, z): mark every chunk whose skylight may have changed, i.e. every chunk
-   * within kMaxLight + 2 blocks of the column between world y `low` and `high` (the edited cell and the column's old and
-   * new skyTop; everything between them switched between open sky and shadow).
+   * within kMaxLight + 2 blocks of the column between world y `low` and `high` (the edited cell and the column's old
+   * and new skyTop; everything between them switched between open sky and shadow).
    */
   void touchLight(int32_t x, int32_t z, int32_t low, int32_t high, EditBatch &batch);
+  /** Mark every stored chunk of loaded column (cx, cz) dirty. */
+  void touchStoredChunks(int32_t cx, int32_t cz, EditBatch &batch) const;
   /**
    * Column (cx, cz) just loaded unedited. Remesh edited loaded neighbors (meshed against its old voxels or border
    * heights) and give this column storage beside air they dug below its range.
    */
   void refreshEditedNeighbors(int32_t cx, int32_t cz, EditBatch &batch);
-  /** Install the batch's copies and queue partial mesh events for its dirty chunks. */
+  /** Install the batch's copies and hand its dirty chunks to the workers for remeshing (scheduleRemesh). */
   void publish(EditBatch &batch);
 
-  // A worker's finished column and its meshes.
-  struct Result {
-    std::shared_ptr<const Column> column;
-    std::vector<ChunkMesh> meshes;
-    std::vector<BlockXYZ> flow; // restored ocean flow cells
-  };
-  /** Pending flow cells inside column (cx, cz); `take` removes them from flowCandidates_. */
-  std::vector<BlockXYZ> flowIn(int32_t cx, int32_t cz, bool take);
+  /** Queue the stored chunks among `dirty` (sorted, unique) for remeshing on the workers. */
+  void scheduleRemesh(std::vector<ChunkXYZ> dirty);
+  /** Turn finished remeshes into Remeshed events, dropping meshes a newer remesh or an unload made stale. */
+  void deliverRemeshes();
+  /** Forget pending remeshes of column (cx, cz) so they can't land on a reloaded copy of it. */
+  void forgetRemeshes(int32_t cx, int32_t cz);
 
   TerrainBlockIds ids_;
   std::shared_ptr<save::WorldStore> store_; // set before workers see jobs; thread-safe itself
   std::function<void(std::shared_ptr<const Column>)> unloadHook_;
-  // Main thread only.
-  std::unordered_map<uint64_t, std::shared_ptr<const Column>> columns_; // by key()
+  ColumnMap columns_; // loaded, by columnKey()
   std::optional<ChunkXZ> desiredCenter_;
   std::optional<ChunkXZ> readyCenter_;
   std::vector<ChunkXZ> pinnedCenters_;
   std::vector<ColumnMeshEvent> events_;
-  std::vector<BlockXYZ> flowCandidates_; // air cells below sea level the ocean may flow into on the next step
-  double nextFlowTime_ = 0.0;
+  OceanFlow oceanFlow_;
+  std::map<ChunkXYZ, uint64_t> newestRemesh_; // generation of each chunk's newest undelivered remesh
+  uint64_t nextRemeshGeneration_ = 0;
+  ColumnJobQueue jobs_; // last: its workers stop before the state they read goes away
+};
 
-  // Shared with the workers; guarded by mutex_.
-  mutable std::mutex mutex_;
-  std::condition_variable_any wake_;
-  std::deque<ChunkXZ> queue_;                 // nearest first
-  std::unordered_map<uint64_t, bool> wanted_; // queued or running columns; false once cancelled
-  std::unordered_map<uint64_t, std::shared_ptr<const Column>> generated_; // for neighbor lookups while meshing
-  std::vector<Result> results_;
-  std::vector<std::jthread> workers_;
+// The world as collision sees it (collision::CellQuery): collidable blocks, ocean as water, loaded columns. Item
+// physics calls it from several threads while the main thread waits, so no edit runs concurrently.
+class WorldCells {
+public:
+  explicit WorldCells(const CpuWorld &world) : world_(&world) {}
+
+  bool collidable(int32_t x, int32_t y, int32_t z) const { return world_->isCollidable(x, y, z); }
+  bool water(int32_t x, int32_t y, int32_t z) const { return world_->isInfiniteSource(x, y, z); }
+  bool loaded(int32_t x, int32_t z) const {
+    return world_->columnLoaded(floorDiv(x, CHUNK_SIZE), floorDiv(z, CHUNK_SIZE));
+  }
+
+private:
+  const CpuWorld *world_;
 };
 
 } // namespace cpuworld

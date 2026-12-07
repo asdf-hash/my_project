@@ -14,5 +14,11 @@ struct ItemStack {
   bool empty() const { return count == 0; }
   /** Same block (both non-empty), so the stacks may merge. */
   bool sameItem(const ItemStack &other) const { return !empty() && !other.empty() && block == other.block; }
+  /** Reset a stack whose count reached 0 to the canonical empty stack (block 0), so empty stacks compare equal. */
+  void clearIfEmpty() {
+    if (empty()) {
+      *this = {};
+    }
+  }
   bool operator==(const ItemStack &) const = default;
 };

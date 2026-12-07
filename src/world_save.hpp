@@ -7,6 +7,7 @@
 
 #include "cpu_chunk.hpp"
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -18,7 +19,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace save {
@@ -32,6 +33,10 @@ struct Writer {
   template <typename T> void put(const T &value) {
     const auto *raw = reinterpret_cast<const std::uint8_t *>(&value);
     bytes.insert(bytes.end(), raw, raw + sizeof(T));
+  }
+  /** Overwrite bytes already put at `offset` (a count written as a placeholder before its items). */
+  template <typename T> void putAt(std::size_t offset, const T &value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(T));
   }
   void putBytes(const std::vector<std::uint8_t> &data) {
     put(static_cast<std::uint32_t>(data.size()));
@@ -69,10 +74,12 @@ struct Reader {
   }
 };
 
+using ChunkIds = std::array<std::uint16_t, cpuworld::kVoxelsPerChunk>;
+
 // A saved column's voxels, ready to replace a freshly generated column's chunks.
 struct SavedColumn {
   std::int32_t firstChunkY = 0;
-  std::vector<std::unique_ptr<std::array<std::uint16_t, cpuworld::kVoxelsPerChunk>>> chunks; // null = unstored
+  std::vector<std::unique_ptr<ChunkIds>> chunks; // null = unstored
   std::vector<cpuworld::BlockXYZ> flow; // ocean flow candidates pending in the column
 };
 
@@ -122,7 +129,7 @@ public:
   void storeItems(std::int32_t cx, std::int32_t cz, std::vector<std::uint8_t> bytes);
   /** Take the items saved in column (cx, cz) out of the store (they are live again). */
   std::vector<std::uint8_t> takeItems(std::int32_t cx, std::int32_t cz);
-  /** Columns of the store holding items (including regions not loaded yet are read on demand). */
+  /** Whether column (cx, cz) has saved items (its region is read on first use). */
   bool hasItems(std::int32_t cx, std::int32_t cz);
 
   /** Every saved column with voxel edits (reads all region files). */
@@ -148,8 +155,19 @@ private:
     bool dirty = false;
   };
 
+  /** A dirty region's entries, copied out of the store for the writer thread. */
+  struct PendingRegion {
+    std::uint64_t key;
+    std::vector<std::pair<std::uint64_t, Entry>> entries;
+  };
+
+  /** Packs an (x, z) pair (column or region coordinates) into one map key. */
   static std::uint64_t columnKey(std::int32_t cx, std::int32_t cz) {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32u) | static_cast<std::uint32_t>(cz);
+  }
+  /** The (x, z) pair columnKey packed. */
+  static std::array<std::int32_t, 2> keyCoordinates(std::uint64_t key) {
+    return {static_cast<std::int32_t>(key >> 32u), static_cast<std::int32_t>(static_cast<std::uint32_t>(key))};
   }
   static std::uint64_t regionKey(std::int32_t cx, std::int32_t cz) {
     return columnKey(cpuworld::floorDiv(cx, kRegionColumns), cpuworld::floorDiv(cz, kRegionColumns));
@@ -157,9 +175,18 @@ private:
   std::filesystem::path regionPath(std::uint64_t key) const;
   /** The region holding column (cx, cz), read from disk on first use. Caller holds `mutex`. */
   Region &region(std::int32_t cx, std::int32_t cz);
+  /** Read region file `key` into `target`. Caller holds `mutex`. */
+  void readRegion(std::uint64_t key, Region &target) const;
   void writerMain(std::stop_token stop);
   /** Encode and write dirty regions and world.dat. */
   void writeAll();
+  /** Copy the dirty regions' entries out and clear their dirty flags. Caller holds `mutex`. */
+  std::vector<PendingRegion> takeDirtyRegions();
+  /** Encode `region`'s snapshots and write its file. */
+  void writeRegion(PendingRegion &region) const;
+  /** Swap written snapshots for their encoding (frees the voxels) unless a newer edit replaced them meanwhile. */
+  void adoptEncodings(PendingRegion &region);
+  void writeWorldData(const std::vector<std::uint8_t> &data) const;
 
   std::filesystem::path dir;
   mutable std::mutex mutex;

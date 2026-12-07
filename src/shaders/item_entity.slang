@@ -3,20 +3,11 @@
 // terrain, with motion vectors for TAA.
 
 #include "scene_ubo.hlsl"
+#include "shading_shared.hlsl"
 
 // Bindless block textures (renderer.cpp createTextureImages).
 [[vk::binding(11, 0)]]
 Texture2D textures[];
-
-// Must match ItemInstance in renderer.cpp (instance-rate vertex attributes).
-struct ItemInstance {
-  [[vk::location(0)]] float4 center : CENTER;             // xyz: cube center (world), w: edge length
-  [[vk::location(1)]] float4 previousCenter : PREVIOUS;   // xyz: last frame's center
-  [[vk::location(2)]] float4 rotation : ROTATION;         // quaternion (x, y, z, w)
-  [[vk::location(3)]] float4 previousRotation : PREVROT;  // last frame's
-  [[vk::location(4)]] uint4 faces : FACES;                // top, side, bottom texture slots; tint RGBA8 (R low)
-  [[vk::location(5)]] float4 extra : EXTRA;               // x: skylight 0..15
-};
 
 struct ItemVertex {
   float4 pos : SV_Position;
@@ -27,27 +18,6 @@ struct ItemVertex {
   nointerpolation float3 tint : TEXCOORD4;
   float viewDepth : TEXCOORD5;
 };
-
-// Must match slang.slang (vanilla lightmap and fog).
-static const float SKY_LIGHTMAP[16] = { 24.0f / 255.0f,  34.0f / 255.0f,  44.0f / 255.0f,  56.0f / 255.0f,
-                                        67.0f / 255.0f,  80.0f / 255.0f,  94.0f / 255.0f,  108.0f / 255.0f,
-                                        123.0f / 255.0f, 139.0f / 255.0f, 155.0f / 255.0f, 172.0f / 255.0f,
-                                        190.0f / 255.0f, 210.0f / 255.0f, 231.0f / 255.0f, 1.0f };
-static const float3 WATER_FOG_COLOR = float3(0.06f, 0.18f, 0.34f);
-static const float WATER_FOG_DISTANCE = 48.0f;
-
-float vanillaLightmap(float level) {
-  const float clamped = clamp(level, 0.0f, 15.0f);
-  const uint low = min(uint(clamped), 14u);
-  const float topTrim = lerp(1.0f, 0.95f, saturate((clamped - 12.0f) / 3.0f));
-  return lerp(SKY_LIGHTMAP[low], SKY_LIGHTMAP[low + 1u], clamped - float(low)) * topTrim;
-}
-float3 linearToSrgb(float3 c) {
-  return select(c <= 0.0031308f, c * 12.92f, 1.055f * pow(max(c, 0.0f), 1.0f / 2.4f) - 0.055f);
-}
-float3 srgbToLinear(float3 c) {
-  return select(c <= 0.04045f, c / 12.92f, pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f));
-}
 
 // Faces: +x, -x, +y, -y, +z, -z; per face the 4 corners (unit cube, -0.5..0.5) counter-clockwise from outside, with
 // the texture's bottom-left first.
@@ -98,30 +68,22 @@ struct ItemFragmentOutput {
 
 [shader("fragment")]
 ItemFragmentOutput itemFragmentMain(ItemVertex input) {
-  const int2 texel = clamp(int2(floor(input.uv * 16.0f)), int2(0, 0), int2(15, 15));
-  float4 color = textures[NonUniformResourceIndex(input.texture)].Load(int3(texel, 0));
+  float4 color = textures[NonUniformResourceIndex(input.texture)].Load(int3(blockTexel(input.uv), 0));
   if (color.a < 0.5f) {
     discard; // cutout (leaves)
   }
   color.rgb *= input.tint;
-  float3 lit = srgbToLinear(linearToSrgb(color.rgb) * input.light);
+  const float3 lit = srgbToLinear(linearToSrgb(color.rgb) * input.light);
 
   // Fog like slang.slang composeFragment (no water-surface term: items are drawn in the opaque pass).
-  const float2 currentUv = input.pos.xy / ubo.renderSize;
   const bool underwater = ubo.viewRayScale.z > 0.5f;
-  const float2 ndc = currentUv * 2.0f - 1.0f;
-  const float cameraDistance = input.viewDepth * length(float3(ndc * ubo.viewRayScale.xy, 1.0f));
-  const float borderFogEnd = ubo.viewRayScale.w;
-  const float haze = 0.3f * saturate(cameraDistance / borderFogEnd);
-  const float border = smoothstep(borderFogEnd * 0.85f, borderFogEnd, cameraDistance);
-  const float fogAmount = underwater ? saturate(cameraDistance / WATER_FOG_DISTANCE)
-                                     : 1.0f - (1.0f - haze) * (1.0f - border);
-  const float3 skyColor = underwater ? WATER_FOG_COLOR : float3(0.55f, 0.72f, 0.9f);
+  const float cameraDistance =
+      fragmentCameraDistance(input.pos.xy / ubo.renderSize, input.viewDepth, ubo.viewRayScale.xy);
+  const float fogAmount = sceneFogAmount(cameraDistance, underwater, ubo.viewRayScale.w);
+  const float3 skyColor = underwater ? WATER_FOG_COLOR : SKY_COLOR;
 
-  const float2 previousNdc = input.previousClip.xy / input.previousClip.w;
-  const float2 previousUv = float2(previousNdc.x * 0.5f + 0.5f, 0.5f - previousNdc.y * 0.5f);
   ItemFragmentOutput output;
   output.color = float4(lerp(lit, skyColor, fogAmount), 1.0f);
-  output.motion = float4(previousUv - currentUv, input.previousClip.z / input.previousClip.w, input.pos.z);
+  output.motion = motionVector(input.pos, input.previousClip, ubo.renderSize);
   return output;
 }

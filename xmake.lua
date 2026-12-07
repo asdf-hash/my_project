@@ -6,6 +6,11 @@ if not is_plat("mingw") then
 end
 
 add_rules("mode.debug", "mode.release")
+
+-- GLM SIMD (SSE/AVX from -march, see cpu_world). GLM 1.0 only takes the SIMD paths for aligned types, so the default
+-- gentypes are aligned too: vec3 becomes 16 bytes. GPU-shared structs use packed types (shaders/gpu_shared.hlsl).
+-- Global, not per target: every translation unit must agree on glm's type layouts.
+add_defines("GLM_FORCE_INTRINSICS", "GLM_FORCE_DEFAULT_ALIGNED_GENTYPES")
 set_defaultmode("release")
 -- -O3 explicitly: not xmake's release default on every platform.
 if is_mode("release") then
@@ -78,7 +83,7 @@ rule_end()
 -- CPU terrain generation + meshing (static lib linked into the engine).
 target("cpu_world")
     set_kind("static")
-    add_files("src/cpu_world.cpp", "src/cpu_mesher.cpp", "src/cpu_light.cpp", "src/world_save.cpp",
+    add_files("src/cpu_world.cpp", "src/column_jobs.cpp", "src/cpu_mesher.cpp", "src/cpu_light.cpp", "src/world_save.cpp",
               "src/lod_overrides.cpp", "src/world_gen.cpp", "src/mc_seed.cpp")
     -- No FMA contraction in the terrain ports: AVX2 and scalar builds then give bit-identical heights, and the
     -- Minecraft terrain (shared HLSL compiled as C++) rounds like the shader.
@@ -95,8 +100,8 @@ target("engine")
     add_deps("cpu_world")
     add_files("src/main.cpp", "src/renderer.cpp", "src/renderer_input.cpp", "src/renderer_pipelines.cpp",
               "src/renderer_resources.cpp", "src/renderer_frame.cpp", "src/renderer_passes.cpp",
-              "src/renderer_streaming.cpp", "src/renderer_gameplay.cpp", "src/camera.cpp", "src/block_registry.cpp", "src/player.cpp", "src/gui.cpp",
-              "src/inventory.cpp", "src/screens.cpp", "src/item_entity.cpp", "src/collision.cpp",
+              "src/renderer_streaming.cpp", "src/game.cpp", "src/camera.cpp", "src/block_registry.cpp", "src/player.cpp", "src/gui.cpp",
+              "src/inventory.cpp", "src/screens.cpp", "src/item_entity.cpp",
               "src/stb_image_impl.cpp", "src/world_select.cpp")
     -- vulkan.hpp/glm/glfw parsed once, not on every renderer.cpp edit (~5 s).
     set_pcxxheader("src/pch.hpp")
@@ -140,3 +145,14 @@ target("engine")
         os.cp("$(projectdir)/src/textures", target:targetdir())
         os.cp("$(projectdir)/src/blocks.txt", target:targetdir())
     end)
+
+-- Unit tests (GoogleTest from the system). Not built by plain `xmake`: `xmake build tests && xmake run tests`.
+target("tests")
+    set_kind("binary")
+    set_default(false)
+    add_deps("cpu_world")
+    add_includedirs("src")
+    add_files("tests/*.cpp", "src/inventory.cpp")
+    -- Shared shader code compiled as C++ must round like the SIMD port (see cpu_world's terrain files).
+    add_cxflags("-ffp-contract=off", {force = true})
+    add_links("gtest", "gtest_main")

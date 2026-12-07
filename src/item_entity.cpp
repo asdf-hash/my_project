@@ -1,27 +1,43 @@
 #include "item_entity.hpp"
 
+#include "cpu_world.hpp"
 #include "job_pool.hpp"
 #include "world_save.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numbers>
 
 namespace {
 
-constexpr double kDragCoefficient = 1.05; // cube face-on
-constexpr double kMaxSpeed = 30.0;        // m/s
+constexpr double kDragCoefficient = 1.05;  // cube face-on
+constexpr double kMaxSpeed = 30.0;         // m/s
 constexpr double kMaxSubstepTravel = 0.05; // m per substep (well under the 0.125 half size: no tunnelling)
 constexpr int kMinSubsteps = 4;
 constexpr int kMaxSubsteps = 16;
 constexpr int kSolverIterations = 8;
 constexpr double kRestitutionThreshold = 1.0; // m/s: slower impacts don't bounce
 constexpr double kPenetrationSlop = 0.001;
-constexpr double kSleepSpeed = 0.1;         // m/s
-constexpr double kSleepAngularSpeed = 0.5;  // rad/s
+constexpr double kSleepSpeed = 0.1;        // m/s
+constexpr double kSleepAngularSpeed = 0.5; // rad/s
 constexpr double kMergeRadius = 1.5;       // blocks
+constexpr double kMinDensity = 10.0;       // kg/m^3, so a body's mass is never ~0
+constexpr double kMaxTilt = 0.4;           // rad: spawned bodies tilt up to this much, so drops don't all land alike
+constexpr double kAirSpinDrag = 0.1;       // 1/s
+constexpr double kWaterSpinDrag = 4.0;     // 1/s at full submersion
+constexpr double kRollingResistance = 2.0; // 1/s spin decay while touching terrain
+constexpr double kSupportProbe = 0.02;     // m below the contact points an asleep body looks for support
+constexpr int kAsleepRecheckTicks = 40;    // asleep bodies re-check their support this often (staggered by index)
+constexpr double kPushOutDamping = 0.75;   // velocity kept when pushed out of a block
+constexpr std::size_t kParallelGrain = 64; // bodies per physics job
+// Vanilla mergeWithNeighbours cadence: every 2 ticks after changing block cell, else every 40.
+constexpr int kMovingMergeTicks = 2;
+constexpr int kRestingMergeTicks = 40;
+// Pickup reaches this far around the collector's box (vanilla Player.aiStep inflate(1, 0.5, 1)).
+const glm::dvec3 kPickupReach{1.0, 0.5, 1.0};
 
 std::uint32_t xorshift(std::uint32_t &state) {
   state ^= state << 13u;
@@ -93,7 +109,8 @@ struct Contact {
  *
  * @return false when the point is in open space, or buried so deep no neighbor face is open.
  */
-bool pointContact(const glm::dvec3 &p, const collision::CellQuery &world, glm::dvec3 &normal, double &depth) {
+template <collision::CellQuery World>
+bool pointContact(const glm::dvec3 &p, const World &world, glm::dvec3 &normal, double &depth) {
   const std::int32_t x = cellOf(p.x);
   const std::int32_t y = cellOf(p.y);
   const std::int32_t z = cellOf(p.z);
@@ -104,8 +121,8 @@ bool pointContact(const glm::dvec3 &p, const collision::CellQuery &world, glm::d
     glm::ivec3 step;
     double depth;
   };
-  const Exit exits[] = {{{1, 0, 0}, x + 1.0 - p.x}, {{-1, 0, 0}, p.x - x},     {{0, 1, 0}, y + 1.0 - p.y},
-                        {{0, -1, 0}, p.y - y},     {{0, 0, 1}, z + 1.0 - p.z}, {{0, 0, -1}, p.z - z}};
+  const Exit exits[] = {{{1, 0, 0}, x + 1.0 - p.x}, {{-1, 0, 0}, p.x - x},      {{0, 1, 0}, y + 1.0 - p.y},
+                        {{0, -1, 0}, p.y - y},      {{0, 0, 1}, z + 1.0 - p.z}, {{0, 0, -1}, p.z - z}};
   depth = std::numeric_limits<double>::max();
   for (const Exit &exit : exits) {
     if (exit.depth < depth && !world.collidable(x + exit.step.x, y + exit.step.y, z + exit.step.z)) {
@@ -144,14 +161,15 @@ void ItemEntityWorld::spawn(const glm::dvec3 &center, const glm::dvec3 &initialV
   // Random yaw, slight tilt: drops don't all land the same way.
   const double yaw = random01(state) * 2.0 * std::numbers::pi;
   const glm::dvec3 tiltAxis = glm::normalize(glm::dvec3(random01(state) - 0.5, 0.0, random01(state) - 0.5) + 1e-9);
-  const glm::dquat rotation = glm::angleAxis(random01(state) * 0.4, tiltAxis) * glm::angleAxis(yaw, glm::dvec3(0, 1, 0));
+  const glm::dquat rotation =
+      glm::angleAxis(random01(state) * kMaxTilt, tiltAxis) * glm::angleAxis(yaw, glm::dvec3(0, 1, 0));
   position.push_back(center);
   previousPosition.push_back(center);
   orientation.push_back(rotation);
   previousOrientation.push_back(rotation);
   velocity.push_back(initialVelocity);
   angularVelocity.push_back(spin);
-  density.push_back(std::max(blockDensity, 10.0));
+  density.push_back(std::max(blockDensity, kMinDensity));
   stack.push_back(item);
   age.push_back(0);
   pickupDelay.push_back(initialPickupDelay);
@@ -161,8 +179,8 @@ void ItemEntityWorld::spawn(const glm::dvec3 &center, const glm::dvec3 &initialV
   rng.push_back(state);
 }
 
-bool ItemEntityWorld::substep(std::size_t i, double dt, const collision::CellQuery &world, bool &onGround,
-                              bool &inWater) {
+template <collision::CellQuery World>
+bool ItemEntityWorld::substep(std::size_t i, double dt, const World &world, bool &onGround, bool &inWater) {
   glm::dvec3 &c = position[i];
   glm::dquat &q = orientation[i];
   glm::dvec3 &v = velocity[i];
@@ -198,7 +216,7 @@ bool ItemEntityWorld::substep(std::size_t i, double dt, const collision::CellQue
   v += force * inverseMass * dt;
   w += torque * inverseInertia * dt;
   // Rotational drag: strong in water, slight in air.
-  w *= std::exp(-(0.1 + 4.0 * fraction) * dt);
+  w *= std::exp(-(kAirSpinDrag + kWaterSpinDrag * fraction) * dt);
   if (glm::length(v) > kMaxSpeed) {
     v *= kMaxSpeed / glm::length(v);
   }
@@ -280,18 +298,18 @@ bool ItemEntityWorld::substep(std::size_t i, double dt, const collision::CellQue
   }
   c += positive - negative;
   // Rolling resistance: contacts bleed off spin so resting cubes settle.
-  w *= std::exp(-2.0 * dt);
+  w *= std::exp(-kRollingResistance * dt);
   return true;
 }
 
-bool ItemEntityWorld::supported(std::size_t i, const collision::CellQuery &world) const {
+template <collision::CellQuery World> bool ItemEntityWorld::supported(std::size_t i, const World &world) const {
   const glm::dmat3 rotation = glm::mat3_cast(orientation[i]);
   const glm::dvec3 &c = position[i];
   if (world.water(cellOf(c.x), cellOf(c.y), cellOf(c.z))) {
     return false;
   }
   for (const glm::dvec3 &point : kContactPoints) {
-    const glm::dvec3 p = c + rotation * (point * kHalfSize) - glm::dvec3(0.0, 0.02, 0.0);
+    const glm::dvec3 p = c + rotation * (point * kHalfSize) - glm::dvec3(0.0, kSupportProbe, 0.0);
     if (world.collidable(cellOf(p.x), cellOf(p.y), cellOf(p.z))) {
       return true;
     }
@@ -299,7 +317,41 @@ bool ItemEntityWorld::supported(std::size_t i, const collision::CellQuery &world
   return false;
 }
 
-void ItemEntityWorld::physics(std::size_t i, const collision::CellQuery &world) {
+template <collision::CellQuery World>
+void ItemEntityWorld::pushOutOfBlock(std::size_t i, const glm::ivec3 &cell, const World &world) {
+  // Head for the nearest open side (vanilla moveTowardsClosestSpace: north, south, west, east or up) without
+  // collision this tick.
+  glm::dvec3 &c = position[i];
+  glm::dvec3 &v = velocity[i];
+  const glm::dvec3 frac = c - glm::dvec3(cell);
+  struct Side {
+    glm::ivec3 step;
+    int axis;
+    double distance;
+  };
+  const Side sides[] = {{{0, 0, -1}, 2, frac.z},
+                        {{0, 0, 1}, 2, 1.0 - frac.z},
+                        {{-1, 0, 0}, 0, frac.x},
+                        {{1, 0, 0}, 0, 1.0 - frac.x},
+                        {{0, 1, 0}, 1, 1.0 - frac.y}};
+  const Side *best = &sides[4];
+  double bestDistance = std::numeric_limits<double>::max();
+  for (const Side &side : sides) {
+    const glm::ivec3 next = cell + side.step;
+    if (!world.collidable(next.x, next.y, next.z) && side.distance < bestDistance) {
+      best = &side;
+      bestDistance = side.distance;
+    }
+  }
+  v *= kPushOutDamping;
+  // Vanilla: 0.1-0.3 blocks per tick out of the block.
+  v[best->axis] = (random01(rng[i]) * 0.2 + 0.1) / kTickSeconds * static_cast<double>(best->step[best->axis]);
+  c += v * kTickSeconds;
+  flags[i] &= static_cast<std::uint8_t>(~(kOnGround | kAsleep));
+  restTicks[i] = 0;
+}
+
+template <collision::CellQuery World> void ItemEntityWorld::physics(std::size_t i, const World &world) {
   glm::dvec3 &c = position[i];
   glm::dvec3 &v = velocity[i];
   glm::dvec3 &w = angularVelocity[i];
@@ -325,42 +377,16 @@ void ItemEntityWorld::physics(std::size_t i, const collision::CellQuery &world) 
   }
   if ((state & kAsleep) != 0) {
     // Re-check now and then: still resting on terrain, out of water?
-    if ((age[i] + static_cast<std::int32_t>(i)) % 40 != 0 || supported(i, world)) {
+    if ((age[i] + static_cast<std::int32_t>(i)) % kAsleepRecheckTicks != 0 || supported(i, world)) {
       return;
     }
     state &= static_cast<std::uint8_t>(~kAsleep);
     restTicks[i] = 0;
   }
 
-  // Center inside a block (one was placed on it): head for the nearest open side (vanilla
-  // moveTowardsClosestSpace: north, south, west, east or up) without collision this tick.
   const glm::ivec3 cell(cellOf(c.x), cellOf(c.y), cellOf(c.z));
   if (world.collidable(cell.x, cell.y, cell.z)) {
-    const glm::dvec3 frac = c - glm::dvec3(cell);
-    struct Side {
-      glm::ivec3 step;
-      int axis;
-      double distance;
-    };
-    const Side sides[] = {{{0, 0, -1}, 2, frac.z},
-                          {{0, 0, 1}, 2, 1.0 - frac.z},
-                          {{-1, 0, 0}, 0, frac.x},
-                          {{1, 0, 0}, 0, 1.0 - frac.x},
-                          {{0, 1, 0}, 1, 1.0 - frac.y}};
-    const Side *best = &sides[4];
-    double bestDistance = std::numeric_limits<double>::max();
-    for (const Side &side : sides) {
-      const glm::ivec3 next = cell + side.step;
-      if (!world.collidable(next.x, next.y, next.z) && side.distance < bestDistance) {
-        best = &side;
-        bestDistance = side.distance;
-      }
-    }
-    v *= 0.75;
-    v[best->axis] = (random01(rng[i]) * 0.2 + 0.1) / kTickSeconds * static_cast<double>(best->step[best->axis]);
-    c += v * kTickSeconds;
-    state &= static_cast<std::uint8_t>(~(kOnGround | kAsleep));
-    restTicks[i] = 0;
+    pushOutOfBlock(i, cell, world);
     return;
   }
 
@@ -410,29 +436,27 @@ std::pair<std::size_t, std::size_t> ItemEntityWorld::gridCell(std::int32_t x, st
 
 void ItemEntityWorld::mergeNearby() {
   const auto mergeable = [&](std::size_t i) {
-    return (flags[i] & kDead) == 0 && age[i] < kLifetimeTicks && mergeDelay[i] == 0 &&
-           stack[i].count < kMaxEntityStack;
+    return (flags[i] & kDead) == 0 && age[i] < kLifetimeTicks && mergeDelay[i] == 0 && stack[i].count < kMaxEntityStack;
   };
   // Center boxes of the unrotated cube, as vanilla's item boxes.
-  const auto boxOf = [&](std::size_t i) {
-    return collision::Box{position[i] - kHalfSize, position[i] + kHalfSize};
-  };
+  const auto boxOf = [&](std::size_t i) { return collision::Box{position[i] - kHalfSize, position[i] + kHalfSize}; };
   for (std::size_t i = 0; i < size(); ++i) {
     if (!mergeable(i)) {
       continue;
     }
-    // Vanilla: every 2 ticks after changing block cell, else every 40.
     const bool changedCell = cellOf(position[i].x) != cellOf(previousPosition[i].x) ||
                              cellOf(position[i].y) != cellOf(previousPosition[i].y) ||
                              cellOf(position[i].z) != cellOf(previousPosition[i].z);
-    if (age[i] % (changedCell ? 2 : 40) != 0) {
+    if (age[i] % (changedCell ? kMovingMergeTicks : kRestingMergeTicks) != 0) {
       continue;
     }
     collision::Box reach = boxOf(i);
     reach.min -= glm::dvec3(kMergeRadius);
     reach.max += glm::dvec3(kMergeRadius);
-    const glm::ivec3 low(cellOf(reach.min.x - kHalfSize), cellOf(reach.min.y - kHalfSize), cellOf(reach.min.z - kHalfSize));
-    const glm::ivec3 high(cellOf(reach.max.x + kHalfSize), cellOf(reach.max.y + kHalfSize), cellOf(reach.max.z + kHalfSize));
+    const glm::ivec3 low(cellOf(reach.min.x - kHalfSize), cellOf(reach.min.y - kHalfSize),
+                         cellOf(reach.min.z - kHalfSize));
+    const glm::ivec3 high(cellOf(reach.max.x + kHalfSize), cellOf(reach.max.y + kHalfSize),
+                          cellOf(reach.max.z + kHalfSize));
     for (std::int32_t y = low.y; y <= high.y && mergeable(i); ++y) {
       for (std::int32_t z = low.z; z <= high.z && mergeable(i); ++z) {
         for (std::int32_t x = low.x; x <= high.x && mergeable(i); ++x) {
@@ -445,19 +469,7 @@ void ItemEntityWorld::mergeNearby() {
             }
             // The larger stack absorbs the smaller (vanilla tryToMerge; ties go to the other entity).
             const std::size_t into = stack[j].count < stack[i].count ? i : j;
-            const std::size_t from = into == i ? j : i;
-            const int moved = std::min<int>(stack[from].count, kMaxEntityStack - stack[into].count);
-            stack[into].count = static_cast<std::uint16_t>(stack[into].count + moved);
-            stack[from].count = static_cast<std::uint16_t>(stack[from].count - moved);
-            pickupDelay[into] = std::max(pickupDelay[into], pickupDelay[from]);
-            mergeDelay[into] = std::max(mergeDelay[into], mergeDelay[from]);
-            age[into] = std::min(age[into], age[from]);
-            if (stack[from].count == 0) {
-              flags[from] |= kDead;
-              flights.push_back(Flight{.from = position[from], .orientation = orientation[from],
-                                       .stack = ItemStack{.block = stack[into].block, .count = static_cast<std::uint16_t>(moved)},
-                                       .toCollector = false, .to = position[into]});
-            }
+            mergeStacks(into, into == i ? j : i);
           }
         }
       }
@@ -465,10 +477,27 @@ void ItemEntityWorld::mergeNearby() {
   }
 }
 
+void ItemEntityWorld::mergeStacks(std::size_t into, std::size_t from) {
+  const int moved = std::min<int>(stack[from].count, kMaxEntityStack - stack[into].count);
+  stack[into].count = static_cast<std::uint16_t>(stack[into].count + moved);
+  stack[from].count = static_cast<std::uint16_t>(stack[from].count - moved);
+  pickupDelay[into] = std::max(pickupDelay[into], pickupDelay[from]);
+  mergeDelay[into] = std::max(mergeDelay[into], mergeDelay[from]);
+  age[into] = std::min(age[into], age[from]);
+  if (stack[from].count == 0) {
+    flags[from] |= kDead;
+    flights.push_back(Flight{.from = position[from],
+                             .orientation = orientation[from],
+                             .stack = ItemStack{.block = stack[into].block, .count = static_cast<std::uint16_t>(moved)},
+                             .toCollector = false,
+                             .to = position[into]});
+  }
+}
+
 void ItemEntityWorld::collect(const Collector &collector) {
   collision::Box reach = collector.box;
-  reach.min -= glm::dvec3(1.0, 0.5, 1.0);
-  reach.max += glm::dvec3(1.0, 0.5, 1.0);
+  reach.min -= kPickupReach;
+  reach.max += kPickupReach;
   const glm::ivec3 low(cellOf(reach.min.x - kSize), cellOf(reach.min.y - kSize), cellOf(reach.min.z - kSize));
   const glm::ivec3 high(cellOf(reach.max.x + kSize), cellOf(reach.max.y + kSize), cellOf(reach.max.z + kSize));
   for (std::int32_t y = low.y; y <= high.y; ++y) {
@@ -482,9 +511,11 @@ void ItemEntityWorld::collect(const Collector &collector) {
           }
           const int taken = std::clamp(collector.take(stack[i]), 0, static_cast<int>(stack[i].count));
           if (taken > 0) {
-            flights.push_back(Flight{.from = position[i], .orientation = orientation[i],
-                                     .stack = ItemStack{.block = stack[i].block, .count = static_cast<std::uint16_t>(taken)},
-                                     .toCollector = true});
+            flights.push_back(
+                Flight{.from = position[i],
+                       .orientation = orientation[i],
+                       .stack = ItemStack{.block = stack[i].block, .count = static_cast<std::uint16_t>(taken)},
+                       .toCollector = true});
           }
           stack[i].count = static_cast<std::uint16_t>(stack[i].count - taken);
           if (stack[i].count == 0) {
@@ -497,37 +528,25 @@ void ItemEntityWorld::collect(const Collector &collector) {
 }
 
 void ItemEntityWorld::eraseAt(std::size_t i) {
-  const std::size_t last = size() - 1;
-  if (i != last) {
-    position[i] = position[last];
-    previousPosition[i] = previousPosition[last];
-    orientation[i] = orientation[last];
-    previousOrientation[i] = previousOrientation[last];
-    velocity[i] = velocity[last];
-    angularVelocity[i] = angularVelocity[last];
-    density[i] = density[last];
-    stack[i] = stack[last];
-    age[i] = age[last];
-    pickupDelay[i] = pickupDelay[last];
-    mergeDelay[i] = mergeDelay[last];
-    flags[i] = flags[last];
-    restTicks[i] = restTicks[last];
-    rng[i] = rng[last];
-  }
-  position.pop_back();
-  previousPosition.pop_back();
-  orientation.pop_back();
-  previousOrientation.pop_back();
-  velocity.pop_back();
-  angularVelocity.pop_back();
-  density.pop_back();
-  stack.pop_back();
-  age.pop_back();
-  pickupDelay.pop_back();
-  mergeDelay.pop_back();
-  flags.pop_back();
-  restTicks.pop_back();
-  rng.pop_back();
+  // Swap-remove: the last body takes slot i in every array.
+  const auto moveLastTo = [i](auto &array) {
+    array[i] = array.back();
+    array.pop_back();
+  };
+  moveLastTo(position);
+  moveLastTo(previousPosition);
+  moveLastTo(orientation);
+  moveLastTo(previousOrientation);
+  moveLastTo(velocity);
+  moveLastTo(angularVelocity);
+  moveLastTo(density);
+  moveLastTo(stack);
+  moveLastTo(age);
+  moveLastTo(pickupDelay);
+  moveLastTo(mergeDelay);
+  moveLastTo(flags);
+  moveLastTo(restTicks);
+  moveLastTo(rng);
 }
 
 void ItemEntityWorld::removeDead() {
@@ -538,7 +557,8 @@ void ItemEntityWorld::removeDead() {
   }
 }
 
-void ItemEntityWorld::tick(const collision::CellQuery &world, JobPool *pool, const Collector *collector) {
+template <collision::CellQuery World>
+void ItemEntityWorld::tick(const World &world, JobPool *pool, const Collector *collector) {
   ++tickCount;
   const std::size_t awake =
       static_cast<std::size_t>(std::ranges::count_if(flags, [](std::uint8_t f) { return (f & kAsleep) == 0; }));
@@ -548,7 +568,7 @@ void ItemEntityWorld::tick(const collision::CellQuery &world, JobPool *pool, con
     }
   };
   if (pool != nullptr && awake >= kParallelThreshold) {
-    pool->parallelFor(size(), 64, run);
+    pool->parallelFor(size(), kParallelGrain, run);
   } else {
     run(0, size());
   }
@@ -561,7 +581,7 @@ void ItemEntityWorld::tick(const collision::CellQuery &world, JobPool *pool, con
 }
 
 std::vector<std::uint8_t> ItemEntityWorld::saveColumn(std::int32_t cx, std::int32_t cz, std::int32_t chunkSize,
-                                                     bool remove) {
+                                                      bool remove) {
   save::Writer out;
   std::uint32_t count = 0;
   out.put(count);
@@ -640,3 +660,6 @@ void ItemEntityWorld::wakeAround(std::int32_t x, std::int32_t y, std::int32_t z)
     }
   }
 }
+
+// The game's world; the physics templates are instantiated here only.
+template void ItemEntityWorld::tick(const cpuworld::WorldCells &, JobPool *, const Collector *);

@@ -55,9 +55,39 @@ constexpr double kFatalWaterFallHeight = 50.0;
 constexpr double kFallDamageExponent = 1.5;
 constexpr double kFallDamageVariation = 0.2;
 constexpr int kHurtFlashTicks = 10;
-constexpr double kStepHeight = 1.0;      // walking up ledges this tall without jumping (vanilla: 0.6)
-constexpr float kStepSmoothing = 12.0f;  // camera catch-up rate after a step (1/s)
-constexpr int kRegenIntervalTicks = 80;   // one health point per 4 seconds
+constexpr double kStepHeight = 1.0;     // walking up ledges this tall without jumping (vanilla: 0.6)
+constexpr float kStepSmoothing = 12.0f; // camera catch-up rate after a step (1/s)
+constexpr int kRegenIntervalTicks = 80; // one health point per 4 seconds
+constexpr float kViewSmoothing = 15.0f; // eye height and FOV catch-up rate (1/s)
+constexpr float kSprintFovScale = 1.1f;
+constexpr double kStopSpeed = 0.003; // blocks / tick: slower motion components snap to 0 (vanilla)
+constexpr double kMinInputLength = 1.0e-4;
+// 0.16277136 / slipperiness^3 == 1 for normal blocks: walking speed comes out as the base movement speed.
+constexpr double kGroundAccelerationScale = 0.16277136;
+constexpr double kLedgeHopClearance = 0.6; // blocks the box is raised to test a swim ledge hop
+// Sprint-swimming pulls motion.y toward the look direction faster when looking steeply down.
+constexpr double kSteepDiveLookY = -0.2;
+constexpr double kDivePullRate = 0.085;
+constexpr double kSwimPullRate = 0.06;
+constexpr double kHeadWaterOffset = 0.1; // the "water above the head" cell is this far under the box top
+constexpr double kSneakGuardStep = 0.05; // blocks the sneak guard shortens a move by per try
+constexpr double kStepEpsilon = 1.0e-9;
+
+/** Whether `key` is held, counting only while the cursor is captured (an open screen owns the keyboard). */
+bool keyDown(GLFWwindow *window, bool captured, int key) { return captured && glfwGetKey(window, key) == GLFW_PRESS; }
+
+/** +1 when only `positive` is held, -1 when only `negative` is, else 0. */
+float keyAxis(GLFWwindow *window, bool captured, int positive, int negative) {
+  return (keyDown(window, captured, positive) ? 1.0f : 0.0f) - (keyDown(window, captured, negative) ? 1.0f : 0.0f);
+}
+
+/** A sneak-guarded move component shortened by one step toward 0 (snapping to 0 when shorter than a step). */
+double shortenTowardZero(double move) {
+  return std::abs(move) < kSneakGuardStep ? 0.0 : move - std::copysign(kSneakGuardStep, move);
+}
+
+/** Cell coordinate containing `v`. */
+int cellOf(double v) { return static_cast<int>(std::floor(v)); }
 
 } // namespace
 
@@ -142,16 +172,16 @@ namespace {
  * @param height Fall distance, in blocks.
  * @param safeHeight Largest harmless fall (ground or water constant).
  * @param fatalHeight Fall that costs about kMaxHealth (ground or water constant).
- * @return whole health points, randomized by +-kFallDamageVariation.
+ * @param random Source of the +-kFallDamageVariation randomization.
+ * @return whole health points.
  */
-float fallDamage(double height, double safeHeight, double fatalHeight) {
+float fallDamage(double height, double safeHeight, double fatalHeight, std::mt19937 &random) {
   if (height <= safeHeight) {
     return 0.0f;
   }
-  static std::mt19937 rng{std::random_device{}()};
   std::uniform_real_distribution<double> variation(1.0 - kFallDamageVariation, 1.0 + kFallDamageVariation);
   const double severity = (height - safeHeight) / (fatalHeight - safeHeight);
-  const double points = Player::kMaxHealth * std::pow(severity, kFallDamageExponent) * variation(rng);
+  const double points = Player::kMaxHealth * std::pow(severity, kFallDamageExponent) * variation(random);
   return static_cast<float>(std::round(points)); // whole points; a tiny jolt rounds to nothing
 }
 
@@ -164,12 +194,12 @@ void Player::updateFall(double deltaY) {
   }
   if (inWater) {
     // Only the tick you hit the water carries a fall; it resets every tick after.
-    damage(fallDamage(fallDistance, kSafeWaterFallHeight, kFatalWaterFallHeight));
+    damage(fallDamage(fallDistance, kSafeWaterFallHeight, kFatalWaterFallHeight, fallRandom));
     fallDistance = 0.0;
     return;
   }
   if (onGround) {
-    damage(fallDamage(fallDistance, kSafeFallHeight, kFatalFallHeight));
+    damage(fallDamage(fallDistance, kSafeFallHeight, kFatalFallHeight, fallRandom));
     fallDistance = 0.0;
   } else if (deltaY < 0.0) {
     fallDistance -= deltaY;
@@ -202,40 +232,21 @@ void Player::handleKey(int key, int action) {
 }
 
 double Player::boxHeight() const {
-  if (swimmingPose) return kSwimmingHeight;
+  if (swimmingPose) {
+    return kSwimmingHeight;
+  }
   return sneaking ? kSneakingHeight : kStandingHeight;
 }
 
-glm::vec3 Player::eyePosition() const {
+glm::dvec3 Player::eyePosition() const {
   const double alpha = std::clamp(tickAccumulator / kTickSeconds, 0.0, 1.0);
   const glm::dvec3 feet = currentMode == Mode::Spectator ? position : glm::mix(previousPosition, position, alpha);
-  return glm::vec3(feet) + glm::vec3(0.0f, eyeHeight - stepLift, 0.0f);
+  return feet + glm::dvec3(0.0, static_cast<double>(eyeHeight - stepLift), 0.0);
 }
 
 void Player::update(GLFWwindow *window, float deltaTime, const Camera &camera, const cpuworld::CpuWorld &world) {
-  const bool captured = camera.cursorCaptured();
-  auto isKeyDown = [&](int key) { return captured && glfwGetKey(window, key) == GLFW_PRESS; };
-
   if (currentMode == Mode::Spectator) {
-    // The old free-fly camera: no collision, no ticks.
-    const glm::vec3 front = camera.front();
-    const glm::vec3 right = glm::normalize(glm::cross(front, glm::vec3(0.0f, 1.0f, 0.0f)));
-    const double step = spectatorSpeeds[spectatorSpeedIndex] * static_cast<double>(deltaTime);
-    glm::dvec3 delta(0.0);
-    if (isKeyDown(GLFW_KEY_W)) delta += glm::dvec3(front);
-    if (isKeyDown(GLFW_KEY_S)) delta -= glm::dvec3(front);
-    if (isKeyDown(GLFW_KEY_D)) delta += glm::dvec3(right);
-    if (isKeyDown(GLFW_KEY_A)) delta -= glm::dvec3(right);
-    if (isKeyDown(GLFW_KEY_SPACE)) delta.y += 1.0;
-    if (isKeyDown(GLFW_KEY_LEFT_SHIFT)) delta.y -= 1.0;
-    position += delta * step;
-    previousPosition = position;
-    stepLift = 0.0f;
-    eyeHeight = kStandingEye;
-    fovScale = 1.0f;
-    swimmingPose = false;
-    sneaking = false;
-    frozen = false;
+    flySpectator(window, deltaTime, camera);
     return;
   }
 
@@ -248,24 +259,9 @@ void Player::update(GLFWwindow *window, float deltaTime, const Camera &camera, c
     previousPosition = position;
     return;
   }
-  // Spawned inside terrain (or the terrain changed): pop up to the first free spot.
-  while (boxCollides(position + glm::dvec3(-kHalfWidth, 0.0, -kHalfWidth),
-                     position + glm::dvec3(kHalfWidth, boxHeight(), kHalfWidth), world) &&
-         position.y < world::kMaxTerrainHeight + 2) {
-    position.y = std::floor(position.y) + 1.0;
-    previousPosition = position;
-  }
+  popOutOfTerrain(world);
 
-  Input input;
-  input.forward = (isKeyDown(GLFW_KEY_W) ? 1.0f : 0.0f) - (isKeyDown(GLFW_KEY_S) ? 1.0f : 0.0f);
-  input.strafe = (isKeyDown(GLFW_KEY_D) ? 1.0f : 0.0f) - (isKeyDown(GLFW_KEY_A) ? 1.0f : 0.0f);
-  input.jump = isKeyDown(GLFW_KEY_SPACE);
-  input.sneak = isKeyDown(GLFW_KEY_LEFT_SHIFT);
-  if (!isKeyDown(GLFW_KEY_W)) {
-    sprintFromDoubleTap = false;
-  }
-  input.sprint = isKeyDown(GLFW_KEY_LEFT_CONTROL) || sprintFromDoubleTap;
-
+  const Input input = readInput(window, camera.cursorCaptured());
   tickAccumulator += static_cast<double>(deltaTime);
   int ticks = 0;
   while (tickAccumulator >= kTickSeconds) {
@@ -281,37 +277,84 @@ void Player::update(GLFWwindow *window, float deltaTime, const Camera &camera, c
       break;
     }
   }
+  smoothView(deltaTime);
+}
 
+void Player::flySpectator(GLFWwindow *window, float deltaTime, const Camera &camera) {
+  // The old free-fly camera: no collision, no ticks.
+  const bool captured = camera.cursorCaptured();
+  const glm::vec3 front = camera.front();
+  const glm::vec3 right = glm::normalize(glm::cross(front, glm::vec3(0.0f, 1.0f, 0.0f)));
+  const double step = spectatorSpeeds[spectatorSpeedIndex] * static_cast<double>(deltaTime);
+  glm::dvec3 delta(0.0);
+  if (keyDown(window, captured, GLFW_KEY_W)) {
+    delta += glm::dvec3(front);
+  }
+  if (keyDown(window, captured, GLFW_KEY_S)) {
+    delta -= glm::dvec3(front);
+  }
+  if (keyDown(window, captured, GLFW_KEY_D)) {
+    delta += glm::dvec3(right);
+  }
+  if (keyDown(window, captured, GLFW_KEY_A)) {
+    delta -= glm::dvec3(right);
+  }
+  if (keyDown(window, captured, GLFW_KEY_SPACE)) {
+    delta.y += 1.0;
+  }
+  if (keyDown(window, captured, GLFW_KEY_LEFT_SHIFT)) {
+    delta.y -= 1.0;
+  }
+  position += delta * step;
+  previousPosition = position;
+  stepLift = 0.0f;
+  eyeHeight = kStandingEye;
+  fovScale = 1.0f;
+  swimmingPose = false;
+  sneaking = false;
+  frozen = false;
+}
+
+void Player::popOutOfTerrain(const cpuworld::CpuWorld &world) {
+  // Spawned inside terrain (or the terrain changed): pop up to the first free spot.
+  const cpuworld::WorldCells cells(world);
+  while (collision::collides(boxAt(position, boxHeight()), cells) && position.y < world::kMaxTerrainHeight + 2) {
+    position.y = std::floor(position.y) + 1.0;
+    previousPosition = position;
+  }
+}
+
+Player::Input Player::readInput(GLFWwindow *window, bool captured) {
+  Input input;
+  input.forward = keyAxis(window, captured, GLFW_KEY_W, GLFW_KEY_S);
+  input.strafe = keyAxis(window, captured, GLFW_KEY_D, GLFW_KEY_A);
+  input.jump = keyDown(window, captured, GLFW_KEY_SPACE);
+  input.sneak = keyDown(window, captured, GLFW_KEY_LEFT_SHIFT);
+  if (!keyDown(window, captured, GLFW_KEY_W)) {
+    sprintFromDoubleTap = false;
+  }
+  input.sprint = keyDown(window, captured, GLFW_KEY_LEFT_CONTROL) || sprintFromDoubleTap;
+  return input;
+}
+
+void Player::smoothView(float deltaTime) {
   // Smooth the eye height and FOV toward their targets (per frame, frame-rate independent).
-  const float blend = 1.0f - std::exp(-deltaTime * 15.0f);
+  const float blend = 1.0f - std::exp(-deltaTime * kViewSmoothing);
   stepLift *= std::exp(-deltaTime * kStepSmoothing);
-  const float targetEye = swimmingPose                                ? kSwimmingEye
+  const float targetEye = swimmingPose                               ? kSwimmingEye
                           : sneaking && currentMode == Mode::Walking ? kSneakingEye
                                                                      : kStandingEye;
   eyeHeight += (targetEye - eyeHeight) * blend;
-  const float targetFov = sprinting ? 1.1f : 1.0f;
+  const float targetFov = sprinting ? kSprintFovScale : 1.0f;
   fovScale += (targetFov - fovScale) * blend;
 }
 
 void Player::tick(const Input &input, float yawDegrees, float lookY, const cpuworld::CpuWorld &world) {
   const bool flying = currentMode == Mode::Flying;
-  auto fullBoxFree = [&] {
-    return !boxCollides(position + glm::dvec3(-kHalfWidth, 0.0, -kHalfWidth),
-                        position + glm::dvec3(kHalfWidth, kStandingHeight, kHalfWidth), world);
-  };
+  const cpuworld::WorldCells cells(world);
+  auto fullBoxFree = [&] { return !collision::collides(boxAt(position, kStandingHeight), cells); };
 
-  // Water state at the start of the tick: the box shrunk by 0.4 top and bottom (a 0.6 box ends up as [0.2, 0.4]),
-  // and the cell just below the eyes.
-  {
-    double low = position.y + kWaterBoxShrink;
-    double high = position.y + boxHeight() - kWaterBoxShrink;
-    if (low > high) std::swap(low, high);
-    inWater = boxInWater(glm::dvec3(position.x - kHalfWidth, low, position.z - kHalfWidth),
-                         glm::dvec3(position.x + kHalfWidth, high, position.z + kHalfWidth), world);
-    const double eyeY = position.y + static_cast<double>(eyeHeight) - kEyeWaterOffset;
-    eyesInWater = world.isInfiniteSource(static_cast<int>(std::floor(position.x)), static_cast<int>(std::floor(eyeY)),
-                                         static_cast<int>(std::floor(position.z)));
-  }
+  updateWaterState(world);
   const bool swimPhysics = inWater && !flying;
 
   // Sneaking shrinks the box; standing back up needs room for the full height.
@@ -353,11 +396,18 @@ void Player::tick(const Input &input, float yawDegrees, float lookY, const cpuwo
   const glm::dvec2 rightDir(-std::sin(yaw), std::cos(yaw));
 
   if (flying) {
-    if (input.sneak) motion.y -= kFlyVertical;
-    if (input.jump) motion.y += kFlyVertical;
+    if (input.sneak) {
+      motion.y -= kFlyVertical;
+    }
+    if (input.jump) {
+      motion.y += kFlyVertical;
+    }
   } else if (swimPhysics) {
-    if (input.jump) motion.y += kWaterVerticalPush; // handleFluidJump
-    if (input.sneak) motion.y -= kWaterVerticalPush;
+    if (input.jump)
+      motion.y += kWaterVerticalPush; // handleFluidJump
+    if (input.sneak) {
+      motion.y -= kWaterVerticalPush;
+    }
   } else if (input.jump && onGround) {
     motion.y = kJumpVelocity;
     if (sprinting) {
@@ -370,35 +420,19 @@ void Player::tick(const Input &input, float yawDegrees, float lookY, const cpuwo
   // up while holding Space or with water above the head, so it doesn't launch you out at the surface.
   if (sprintSwimming) {
     const double look = static_cast<double>(lookY);
-    const double pullRate = look < -0.2 ? 0.085 : 0.06;
+    const double pullRate = look < kSteepDiveLookY ? kDivePullRate : kSwimPullRate;
     const bool waterAbove =
-        world.isInfiniteSource(static_cast<int>(std::floor(position.x)), static_cast<int>(std::floor(position.y + 1.0 - 0.1)),
-                               static_cast<int>(std::floor(position.z)));
+        world.isInfiniteSource(cellOf(position.x), cellOf(position.y + 1.0 - kHeadWaterOffset), cellOf(position.z));
     if (look <= 0.0 || input.jump || waterAbove) {
       motion.y += (look - motion.y) * pullRate;
     }
   }
 
   // Acceleration from input (Entity.moveRelative): input normalized to at most 1, times the movement factor.
-  double speed;
-  double horizontalFriction;
-  if (flying) {
-    speed = sprinting ? kFlySpeed * 2.0 : kFlySpeed;
-    horizontalFriction = kAirFriction;
-  } else if (swimPhysics) {
-    speed = kWaterSpeed;
-    horizontalFriction = sprintSwimming ? kSwimFriction : kWaterFriction;
-  } else if (onGround) {
-    const double slipperiness = kGroundSlipperiness * kAirFriction;
-    // 0.16277136 / slipperiness^3 == 1 for normal blocks: walking speed comes out as the base movement speed.
-    speed = kWalkSpeed * (sprinting ? kSprintMultiplier : 1.0) * (0.16277136 / (slipperiness * slipperiness * slipperiness));
-    horizontalFriction = slipperiness;
-  } else {
-    speed = kAirSpeed * (sprinting ? kSprintMultiplier : 1.0);
-    horizontalFriction = kAirFriction;
-  }
+  const Traction traction = currentTraction(flying, swimPhysics, sprintSwimming);
+  const double speed = traction.speed;
   double inputLength = std::sqrt(forward * forward + strafe * strafe);
-  if (inputLength >= 1.0e-4) {
+  if (inputLength >= kMinInputLength) {
     inputLength = std::max(inputLength, 1.0);
     const double scale = speed / inputLength;
     const double forwardAccel = forward * scale;
@@ -409,13 +443,7 @@ void Player::tick(const Input &input, float yawDegrees, float lookY, const cpuwo
 
   move(motion, (sneaking || crawling) && onGround && !flying && !inWater, world);
   updateFall(position.y - previousPosition.y);
-  if (hurtTicks > 0) {
-    --hurtTicks;
-  }
-  if (hp < kMaxHealth && ++regenTicks >= kRegenIntervalTicks) {
-    hp = std::min(hp + 1.0f, kMaxHealth);
-    regenTicks = 0;
-  }
+  updateHealthTimers();
 
   if (flying) {
     motion.y *= kFlyVerticalDamping;
@@ -430,24 +458,64 @@ void Player::tick(const Input &input, float yawDegrees, float lookY, const cpuwo
   } else {
     motion.y = (motion.y - kGravity) * kVerticalDrag;
   }
-  motion.x *= horizontalFriction;
-  motion.z *= horizontalFriction;
+  motion.x *= traction.friction;
+  motion.z *= traction.friction;
 
   // Swimming into a ledge: hop out if the box raised by 0.6 (plus this tick's motion) is free and dry.
   if (swimPhysics && collidedHorizontally) {
-    const glm::dvec3 offset(motion.x, motion.y + 0.6 - (position.y - previousPosition.y), motion.z);
-    const glm::dvec3 boxMin = position + offset + glm::dvec3(-kHalfWidth, 0.0, -kHalfWidth);
-    const glm::dvec3 boxMax = position + offset + glm::dvec3(kHalfWidth, boxHeight(), kHalfWidth);
-    if (!boxCollides(boxMin, boxMax, world) && !boxInWater(boxMin, boxMax, world)) {
+    const glm::dvec3 offset(motion.x, motion.y + kLedgeHopClearance - (position.y - previousPosition.y), motion.z);
+    const collision::Box raised = boxAt(position + offset, boxHeight());
+    if (!collision::collides(raised, cells) && !collision::inWater(raised, cells)) {
       motion.y = kLedgeJump;
     }
   }
 
   // Minecraft zeroes tiny velocities so the player comes to a full stop.
   for (int axis = 0; axis < 3; ++axis) {
-    if (std::abs(motion[axis]) < 0.003) {
+    if (std::abs(motion[axis]) < kStopSpeed) {
       motion[axis] = 0.0;
     }
+  }
+}
+
+void Player::updateWaterState(const cpuworld::CpuWorld &world) {
+  // The box shrunk by 0.4 top and bottom (a 0.6 box ends up as [0.2, 0.4]), and the cell just below the eyes.
+  double low = position.y + kWaterBoxShrink;
+  double high = position.y + boxHeight() - kWaterBoxShrink;
+  if (low > high) {
+    std::swap(low, high);
+  }
+  inWater = collision::inWater({glm::dvec3(position.x - kHalfWidth, low, position.z - kHalfWidth),
+                                glm::dvec3(position.x + kHalfWidth, high, position.z + kHalfWidth)},
+                               cpuworld::WorldCells(world));
+  const double eyeY = position.y + static_cast<double>(eyeHeight) - kEyeWaterOffset;
+  eyesInWater = world.isInfiniteSource(cellOf(position.x), cellOf(eyeY), cellOf(position.z));
+}
+
+Player::Traction Player::currentTraction(bool flying, bool swimPhysics, bool sprintSwimming) const {
+  const double sprintFactor = sprinting ? kSprintMultiplier : 1.0;
+  if (flying) {
+    return {.speed = sprinting ? kFlySpeed * 2.0 : kFlySpeed, .friction = kAirFriction};
+  }
+  if (swimPhysics) {
+    return {.speed = kWaterSpeed, .friction = sprintSwimming ? kSwimFriction : kWaterFriction};
+  }
+  if (onGround) {
+    const double slipperiness = kGroundSlipperiness * kAirFriction;
+    return {.speed =
+                kWalkSpeed * sprintFactor * (kGroundAccelerationScale / (slipperiness * slipperiness * slipperiness)),
+            .friction = slipperiness};
+  }
+  return {.speed = kAirSpeed * sprintFactor, .friction = kAirFriction};
+}
+
+void Player::updateHealthTimers() {
+  if (hurtTicks > 0) {
+    --hurtTicks;
+  }
+  if (hp < kMaxHealth && ++regenTicks >= kRegenIntervalTicks) {
+    hp = std::min(hp + 1.0f, kMaxHealth);
+    regenTicks = 0;
   }
 }
 
@@ -455,102 +523,40 @@ bool Player::overlapsBlock(int x, int y, int z) const {
   if (currentMode == Mode::Spectator) {
     return false;
   }
-  constexpr double eps = 1.0e-7;
-  const glm::dvec3 boxMin = position + glm::dvec3(-kHalfWidth, 0.0, -kHalfWidth);
-  const glm::dvec3 boxMax = position + glm::dvec3(kHalfWidth, boxHeight(), kHalfWidth);
-  return boxMin.x < x + 1 - eps && boxMax.x > x + eps && boxMin.y < y + 1 - eps && boxMax.y > y + eps &&
-         boxMin.z < z + 1 - eps && boxMax.z > z + eps;
+  return collision::overlapsCell(boxAt(position, boxHeight()), x, y, z);
 }
 
-bool Player::boxCollides(const glm::dvec3 &minCorner, const glm::dvec3 &maxCorner,
-                         const cpuworld::CpuWorld &world) const {
-  constexpr double eps = 1.0e-7;
-  const int x0 = static_cast<int>(std::floor(minCorner.x + eps)), x1 = static_cast<int>(std::floor(maxCorner.x - eps));
-  const int y0 = static_cast<int>(std::floor(minCorner.y + eps)), y1 = static_cast<int>(std::floor(maxCorner.y - eps));
-  const int z0 = static_cast<int>(std::floor(minCorner.z + eps)), z1 = static_cast<int>(std::floor(maxCorner.z - eps));
-  for (int y = y0; y <= y1; ++y)
-    for (int z = z0; z <= z1; ++z)
-      for (int x = x0; x <= x1; ++x)
-        if (world.isCollidable(x, y, z)) return true;
-  return false;
-}
-
-bool Player::boxInWater(const glm::dvec3 &minCorner, const glm::dvec3 &maxCorner,
-                        const cpuworld::CpuWorld &world) const {
-  constexpr double eps = 1.0e-7;
-  const int x0 = static_cast<int>(std::floor(minCorner.x + eps)), x1 = static_cast<int>(std::floor(maxCorner.x - eps));
-  const int y0 = static_cast<int>(std::floor(minCorner.y + eps)), y1 = static_cast<int>(std::floor(maxCorner.y - eps));
-  const int z0 = static_cast<int>(std::floor(minCorner.z + eps)), z1 = static_cast<int>(std::floor(maxCorner.z - eps));
-  for (int y = y0; y <= y1; ++y)
-    for (int z = z0; z <= z1; ++z)
-      for (int x = x0; x <= x1; ++x)
-        if (world.isInfiniteSource(x, y, z)) return true;
-  return false;
+collision::Box Player::boxAt(const glm::dvec3 &feet, double height) const {
+  return {feet + glm::dvec3(-kHalfWidth, 0.0, -kHalfWidth), feet + glm::dvec3(kHalfWidth, height, kHalfWidth)};
 }
 
 void Player::move(glm::dvec3 delta, bool sneakGuard, const cpuworld::CpuWorld &world) {
+  const cpuworld::WorldCells cells(world);
   const double height = boxHeight();
-  glm::dvec3 boxMin = position + glm::dvec3(-kHalfWidth, 0.0, -kHalfWidth);
-  glm::dvec3 boxMax = position + glm::dvec3(kHalfWidth, height, kHalfWidth);
+  collision::Box box = boxAt(position, height);
   const glm::dvec3 wanted = delta;
 
   // Sneaking on the ground: shrink the horizontal move until the box would still stand on something.
   if (sneakGuard) {
-    constexpr double step = 0.05;
     /** Whether the box shifted by (dx, dz) still has a collidable block within 1 block below it. */
     auto supported = [&](double dx, double dz) {
-      return boxCollides(boxMin + glm::dvec3(dx, -1.0, dz), boxMax + glm::dvec3(dx, -height, dz), world);
+      return collision::collides({box.min + glm::dvec3(dx, -1.0, dz), box.max + glm::dvec3(dx, -height, dz)}, cells);
     };
     while (delta.x != 0.0 && !supported(delta.x, 0.0)) {
-      delta.x = std::abs(delta.x) < step ? 0.0 : delta.x - std::copysign(step, delta.x);
+      delta.x = shortenTowardZero(delta.x);
     }
     while (delta.z != 0.0 && !supported(0.0, delta.z)) {
-      delta.z = std::abs(delta.z) < step ? 0.0 : delta.z - std::copysign(step, delta.z);
+      delta.z = shortenTowardZero(delta.z);
     }
     while (delta.x != 0.0 && delta.z != 0.0 && !supported(delta.x, delta.z)) {
-      delta.x = std::abs(delta.x) < step ? 0.0 : delta.x - std::copysign(step, delta.x);
-      delta.z = std::abs(delta.z) < step ? 0.0 : delta.z - std::copysign(step, delta.z);
+      delta.x = shortenTowardZero(delta.x);
+      delta.z = shortenTowardZero(delta.z);
     }
   }
 
-  const glm::dvec3 startMin = boxMin, startMax = boxMax;
+  const collision::Box start = box;
   const glm::dvec3 guarded = delta; // after the sneak guard
-
-  /**
-   * Clip a move along one axis against every solid block the swept box touches (AxisAlignedBB.calculate*Offset),
-   * then shift boxMin / boxMax by the result.
-   *
-   * @param axis 0 = x, 1 = y, 2 = z.
-   * @param d Requested displacement along `axis`, in blocks.
-   * @return the allowed displacement.
-   */
-  auto clipAxis = [&](int axis, double d) {
-    if (d == 0.0) {
-      return 0.0;
-    }
-    glm::dvec3 sweptMin = boxMin, sweptMax = boxMax;
-    if (d > 0.0) sweptMax[axis] += d;
-    else sweptMin[axis] += d;
-    constexpr double eps = 1.0e-7;
-    const int x0 = static_cast<int>(std::floor(sweptMin.x + eps)), x1 = static_cast<int>(std::floor(sweptMax.x - eps));
-    const int y0 = static_cast<int>(std::floor(sweptMin.y + eps)), y1 = static_cast<int>(std::floor(sweptMax.y - eps));
-    const int z0 = static_cast<int>(std::floor(sweptMin.z + eps)), z1 = static_cast<int>(std::floor(sweptMax.z - eps));
-    for (int y = y0; y <= y1; ++y)
-      for (int z = z0; z <= z1; ++z)
-        for (int x = x0; x <= x1; ++x) {
-          if (!world.isCollidable(x, y, z)) continue;
-          const glm::dvec3 blockMin(x, y, z);
-          const glm::dvec3 blockMax = blockMin + 1.0;
-          if (d > 0.0 && blockMin[axis] >= boxMax[axis] - eps) {
-            d = std::min(d, blockMin[axis] - boxMax[axis]);
-          } else if (d < 0.0 && blockMax[axis] <= boxMin[axis] + eps) {
-            d = std::max(d, blockMax[axis] - boxMin[axis]);
-          }
-        }
-    boxMin[axis] += d;
-    boxMax[axis] += d;
-    return d;
-  };
+  const auto clipAxis = [&](int axis, double d) { return collision::clipAxis(box, axis, d, cells); };
   delta.y = clipAxis(1, delta.y);
   delta.x = clipAxis(0, delta.x);
   delta.z = clipAxis(2, delta.z);
@@ -560,9 +566,9 @@ void Player::move(glm::dvec3 delta, bool sneakGuard, const cpuworld::CpuWorld &w
   // much, then settle back down onto whatever is there. Kept only if it gets further horizontally.
   const bool blockedHorizontally = delta.x != guarded.x || delta.z != guarded.z;
   if (currentMode == Mode::Walking && blockedHorizontally && (onGround || landed)) {
-    const glm::dvec3 normalMin = boxMin, normalMax = boxMax, normalDelta = delta;
-    boxMin = startMin;
-    boxMax = startMax;
+    const collision::Box normal = box;
+    const glm::dvec3 normalDelta = delta;
+    box = start;
     glm::dvec3 stepped;
     const double stepUp = clipAxis(1, kStepHeight);
     stepped.x = clipAxis(0, guarded.x);
@@ -571,7 +577,7 @@ void Player::move(glm::dvec3 delta, bool sneakGuard, const cpuworld::CpuWorld &w
     stepped.y = stepUp + settleDown;
     const double normalDist = normalDelta.x * normalDelta.x + normalDelta.z * normalDelta.z;
     const double steppedDist = stepped.x * stepped.x + stepped.z * stepped.z;
-    if (steppedDist > normalDist + 1.0e-9 && stepped.y > 1.0e-9) {
+    if (steppedDist > normalDist + kStepEpsilon && stepped.y > kStepEpsilon) {
       delta = stepped;
       landed = true;
       // The camera eases up instead of popping a full block: the render interpolation starts from the raised
@@ -579,16 +585,21 @@ void Player::move(glm::dvec3 delta, bool sneakGuard, const cpuworld::CpuWorld &w
       stepLift += static_cast<float>(stepped.y);
       previousPosition.y += stepped.y;
     } else {
-      boxMin = normalMin;
-      boxMax = normalMax;
+      box = normal;
     }
   }
 
-  position = glm::dvec3((boxMin.x + boxMax.x) * 0.5, boxMin.y, (boxMin.z + boxMax.z) * 0.5);
+  position = glm::dvec3((box.min.x + box.max.x) * 0.5, box.min.y, (box.min.z + box.max.z) * 0.5);
   const bool collidedVertically = delta.y != wanted.y;
   collidedHorizontally = delta.x != wanted.x || delta.z != wanted.z;
   onGround = landed;
-  if (delta.x != wanted.x) motion.x = 0.0;
-  if (delta.z != wanted.z) motion.z = 0.0;
-  if (collidedVertically) motion.y = 0.0;
+  if (delta.x != wanted.x) {
+    motion.x = 0.0;
+  }
+  if (delta.z != wanted.z) {
+    motion.z = 0.0;
+  }
+  if (collidedVertically) {
+    motion.y = 0.0;
+  }
 }

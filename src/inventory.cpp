@@ -8,6 +8,21 @@ namespace {
 
 constexpr int kMax = kMaxInventoryStack;
 
+/** Free space left in an inventory stack (negative if it is over the limit). */
+int roomIn(const ItemStack &stack) { return kMax - stack.count; }
+
+/**
+ * Move up to `limit` items from `from` onto `to`; `to` must hold the same block or be empty with its block set.
+ *
+ * @return the count moved.
+ */
+int moveItems(ItemStack &from, ItemStack &to, int limit) {
+  const int moved = std::min<int>(from.count, limit);
+  to.count = static_cast<std::uint16_t>(to.count + moved);
+  from.count = static_cast<std::uint16_t>(from.count - moved);
+  return moved;
+}
+
 } // namespace
 
 ItemStack Inventory::add(ItemStack stack) {
@@ -16,12 +31,9 @@ ItemStack Inventory::add(ItemStack stack) {
   }
   const auto mergeInto = [&](int index) {
     ItemStack &slot = items[static_cast<size_t>(index)];
-    if (!slot.sameItem(stack) || slot.count >= kMax) {
-      return;
+    if (slot.sameItem(stack) && slot.count < kMax) {
+      moveItems(stack, slot, roomIn(slot));
     }
-    const int moved = std::min<int>(stack.count, kMax - slot.count);
-    slot.count = static_cast<std::uint16_t>(slot.count + moved);
-    stack.count = static_cast<std::uint16_t>(stack.count - moved);
   };
   // Vanilla getSlotWithRemainingSpace: selected slot, offhand, then main slots in order.
   mergeInto(selected);
@@ -34,38 +46,36 @@ ItemStack Inventory::add(ItemStack stack) {
   for (int i = 0; i < kMainSlots && !stack.empty(); ++i) {
     ItemStack &slot = items[static_cast<size_t>(i)];
     if (slot.empty()) {
-      const int moved = std::min<int>(stack.count, kMax);
-      slot = ItemStack{.block = stack.block, .count = static_cast<std::uint16_t>(moved)};
-      stack.count = static_cast<std::uint16_t>(stack.count - moved);
+      slot = ItemStack{.block = stack.block};
+      moveItems(stack, slot, kMax);
     }
   }
-  if (stack.empty()) {
-    stack = {};
-  }
+  stack.clearIfEmpty();
   return stack;
 }
 
 int Inventory::room(std::uint16_t block, int limit) const {
   int total = 0;
-  const auto count = [&](int index) {
+  const auto roomInSlot = [&](int index) {
     const ItemStack &slot = items[static_cast<size_t>(index)];
     if (slot.empty()) {
       return index == kOffhand ? 0 : kMax; // add() never fills an empty offhand
     }
-    return slot.block == block ? kMax - slot.count : 0;
+    return slot.block == block ? roomIn(slot) : 0;
   };
   for (int i = 0; i < kMainSlots && total < limit; ++i) {
-    total += count(i);
+    total += roomInSlot(i);
   }
   if (total < limit) {
-    total += count(kOffhand);
+    total += roomInSlot(kOffhand);
   }
   return std::min(total, limit);
 }
 
 int Inventory::find(std::uint16_t block) const {
   for (int i = 0; i < kMainSlots; ++i) {
-    if (!items[static_cast<size_t>(i)].empty() && items[static_cast<size_t>(i)].block == block) {
+    const ItemStack &slot = items[static_cast<size_t>(i)];
+    if (!slot.empty() && slot.block == block) {
       return i;
     }
   }
@@ -104,9 +114,7 @@ void Menu::moveTo(ItemStack &stack, int begin, int end) {
   for (int i = begin; i < end && !stack.empty(); ++i) {
     ItemStack &slot = slotItem(i);
     if (slot.sameItem(stack) && slot.count < kMax && mayPlace(i, stack)) {
-      const int moved = std::min<int>(stack.count, kMax - slot.count);
-      slot.count = static_cast<std::uint16_t>(slot.count + moved);
-      stack.count = static_cast<std::uint16_t>(stack.count - moved);
+      moveItems(stack, slot, roomIn(slot));
     }
   }
   for (int i = begin; i < end && !stack.empty(); ++i) {
@@ -116,9 +124,7 @@ void Menu::moveTo(ItemStack &stack, int begin, int end) {
       stack = {};
     }
   }
-  if (stack.empty()) {
-    stack = {};
-  }
+  stack.clearIfEmpty();
 }
 
 void Menu::quickMove(int slotId) {
@@ -147,16 +153,7 @@ void Menu::quickMove(int slotId) {
 void Menu::click(int slotId, int button, ClickType type, bool creative, const DropFn &drop) {
   if (slotId == kOutside) {
     if ((type == ClickType::Pickup || type == ClickType::QuickMove) && !carried.empty()) {
-      if (button == 0) {
-        drop(carried);
-        carried = {};
-      } else if (button == 1) {
-        drop(ItemStack{.block = carried.block, .count = 1});
-        carried.count = static_cast<std::uint16_t>(carried.count - 1);
-        if (carried.empty()) {
-          carried = {};
-        }
-      }
+      throwCarried(button, drop);
     }
     return;
   }
@@ -165,36 +162,12 @@ void Menu::click(int slotId, int button, ClickType type, bool creative, const Dr
   }
   ItemStack &slot = slotItem(slotId);
   switch (type) {
-  case ClickType::Pickup: {
+  case ClickType::Pickup:
     if (button != 0 && button != 1) {
       return;
     }
-    if (slot.empty()) {
-      if (!carried.empty() && mayPlace(slotId, carried)) {
-        const int moved = std::min<int>(button == 0 ? carried.count : 1, kMax);
-        slot = ItemStack{.block = carried.block, .count = static_cast<std::uint16_t>(moved)};
-        carried.count = static_cast<std::uint16_t>(carried.count - moved);
-      }
-    } else if (carried.empty()) {
-      const int taken = button == 0 ? slot.count : (slot.count + 1) / 2;
-      carried = ItemStack{.block = slot.block, .count = static_cast<std::uint16_t>(taken)};
-      slot.count = static_cast<std::uint16_t>(slot.count - taken);
-    } else if (mayPlace(slotId, carried)) {
-      if (slot.sameItem(carried)) {
-        const int moved = std::min<int>(button == 0 ? carried.count : 1, kMax - slot.count);
-        slot.count = static_cast<std::uint16_t>(slot.count + std::max(moved, 0));
-        carried.count = static_cast<std::uint16_t>(carried.count - std::max(moved, 0));
-      } else if (carried.count <= kMax) {
-        std::swap(slot, carried);
-      }
-    } else if (slot.sameItem(carried)) {
-      // Can't place here: pick up into the carried stack instead.
-      const int moved = std::min<int>(slot.count, kMax - carried.count);
-      carried.count = static_cast<std::uint16_t>(carried.count + moved);
-      slot.count = static_cast<std::uint16_t>(slot.count - moved);
-    }
+    pickup(slotId, button);
     break;
-  }
   case ClickType::QuickMove:
     quickMove(slotId);
     break;
@@ -206,13 +179,7 @@ void Menu::click(int slotId, int button, ClickType type, bool creative, const Dr
     if (&source == &slot || (source.empty() && slot.empty())) {
       return;
     }
-    if (source.empty()) {
-      std::swap(source, slot);
-    } else if (slot.empty()) {
-      if (mayPlace(slotId, source)) {
-        std::swap(source, slot);
-      }
-    } else if (mayPlace(slotId, source) && source.count <= kMax) {
+    if (source.empty() || (mayPlace(slotId, source) && (slot.empty() || source.count <= kMax))) {
       std::swap(source, slot);
     }
     break;
@@ -229,32 +196,62 @@ void Menu::click(int slotId, int button, ClickType type, bool creative, const Dr
       slot.count = static_cast<std::uint16_t>(slot.count - thrown);
     }
     break;
-  case ClickType::PickupAll: {
-    if (carried.empty()) {
-      break;
-    }
-    // Two passes like vanilla: partial stacks first, then full ones; left button scans forward.
-    const int count = static_cast<int>(slotList.size());
-    for (int pass = 0; pass < 2 && carried.count < kMax; ++pass) {
-      for (int k = 0; k < count && carried.count < kMax; ++k) {
-        const int i = button == 0 ? k : count - 1 - k;
-        ItemStack &other = slotItem(i);
-        if (!other.sameItem(carried) || (pass == 0 && other.count == kMax)) {
-          continue;
-        }
-        const int moved = std::min<int>(other.count, kMax - carried.count);
-        carried.count = static_cast<std::uint16_t>(carried.count + moved);
-        other.count = static_cast<std::uint16_t>(other.count - moved);
-      }
+  case ClickType::PickupAll:
+    if (!carried.empty()) {
+      gatherCarried(button);
     }
     break;
   }
-  }
-  if (slot.empty()) {
-    slot = {};
-  }
-  if (carried.empty()) {
+  slot.clearIfEmpty();
+  carried.clearIfEmpty();
+}
+
+void Menu::throwCarried(int button, const DropFn &drop) {
+  if (button == 0) {
+    drop(carried);
     carried = {};
+  } else if (button == 1) {
+    drop(ItemStack{.block = carried.block, .count = 1});
+    carried.count = static_cast<std::uint16_t>(carried.count - 1);
+    carried.clearIfEmpty();
+  }
+}
+
+void Menu::pickup(int slotId, int button) {
+  ItemStack &slot = slotItem(slotId);
+  if (slot.empty()) {
+    if (!carried.empty() && mayPlace(slotId, carried)) {
+      slot = ItemStack{.block = carried.block};
+      moveItems(carried, slot, button == 0 ? kMax : 1);
+    }
+  } else if (carried.empty()) {
+    carried = ItemStack{.block = slot.block};
+    moveItems(slot, carried, button == 0 ? slot.count : (slot.count + 1) / 2);
+  } else if (mayPlace(slotId, carried)) {
+    if (slot.sameItem(carried)) {
+      const int wanted = button == 0 ? carried.count : 1;
+      moveItems(carried, slot, std::max(std::min(wanted, roomIn(slot)), 0));
+    } else if (carried.count <= kMax) {
+      std::swap(slot, carried);
+    }
+  } else if (slot.sameItem(carried)) {
+    // Can't place here: pick up into the carried stack instead.
+    moveItems(slot, carried, roomIn(carried));
+  }
+}
+
+void Menu::gatherCarried(int button) {
+  // Two passes like vanilla: partial stacks first, then full ones; left button scans forward.
+  const int count = static_cast<int>(slotList.size());
+  for (int pass = 0; pass < 2 && carried.count < kMax; ++pass) {
+    for (int k = 0; k < count && carried.count < kMax; ++k) {
+      const int i = button == 0 ? k : count - 1 - k;
+      ItemStack &other = slotItem(i);
+      if (!other.sameItem(carried) || (pass == 0 && other.count == kMax)) {
+        continue;
+      }
+      moveItems(other, carried, roomIn(carried));
+    }
   }
 }
 
@@ -270,10 +267,10 @@ void Menu::dragOver(int slotId) {
   }
   const ItemStack &slot = slotItem(slotId);
   const bool fits = slot.empty() || (slot.sameItem(carried) && slot.count < kMax);
-  // Left drag can't split into more slots than items carried.
-  const bool enough = dragButton != 0 || static_cast<int>(dragSlotIds.size()) < carried.count;
-  const bool enoughOne = dragButton != 1 || static_cast<int>(dragSlotIds.size()) < carried.count;
-  if (fits && enough && enoughOne && mayPlace(slotId, carried)) {
+  // Left and right drags place at least one item per slot: no more slots than items carried.
+  const bool placesItems = dragButton == 0 || dragButton == 1;
+  const bool itemLeftForSlot = !placesItems || static_cast<int>(dragSlotIds.size()) < carried.count;
+  if (fits && itemLeftForSlot && mayPlace(slotId, carried)) {
     dragSlotIds.push_back(slotId);
   }
 }
@@ -297,9 +294,7 @@ std::vector<ItemStack> Menu::dragPreview(ItemStack &remaining) const {
     }
     result.push_back(slot);
   }
-  if (remaining.empty()) {
-    remaining = {};
-  }
+  remaining.clearIfEmpty();
   return result;
 }
 
@@ -349,46 +344,62 @@ void Menu::returnCarried(const DropFn &drop) {
   }
 }
 
-std::vector<Slot> survivalSlots() {
-  std::vector<Slot> slots;
-  for (int i = 0; i < 4; ++i) { // head first, like vanilla's InventoryMenu
-    slots.push_back(Slot{.index = kArmorBase + 3 - i, .x = 8, .y = 8 + i * 18, .kind = SlotKind::Armor});
-  }
-  for (int row = 0; row < 3; ++row) {
-    for (int col = 0; col < 9; ++col) {
-      slots.push_back(Slot{.index = 9 + col + row * 9, .x = 8 + col * 18, .y = 84 + row * 18, .kind = SlotKind::Storage});
+namespace {
+
+constexpr int kSlotPitch = 18; // GUI pixels between neighbouring slots
+constexpr int kArmorSlots = 4;
+constexpr int kStorageRows = 3;
+
+/** The 27 main storage slots (inventory 9-35) as 3 rows of 9, first item corner at (left, top). */
+void addStorageRows(std::vector<Slot> &slots, int left, int top) {
+  for (int row = 0; row < kStorageRows; ++row) {
+    for (int col = 0; col < kHotbarSlots; ++col) {
+      slots.push_back(Slot{.index = kHotbarSlots + col + row * kHotbarSlots,
+                           .x = left + col * kSlotPitch,
+                           .y = top + row * kSlotPitch,
+                           .kind = SlotKind::Storage});
     }
   }
-  for (int col = 0; col < 9; ++col) {
-    slots.push_back(Slot{.index = col, .x = 8 + col * 18, .y = 142, .kind = SlotKind::Hotbar});
+}
+
+/** The hotbar slots (inventory 0-8) as one row, first item corner at (left, top). */
+void addHotbarRow(std::vector<Slot> &slots, int left, int top) {
+  for (int col = 0; col < kHotbarSlots; ++col) {
+    slots.push_back(Slot{.index = col, .x = left + col * kSlotPitch, .y = top, .kind = SlotKind::Hotbar});
   }
+}
+
+/** Inventory index of the i-th armor slot counted from the head (vanilla stores feet first). */
+int armorFromHead(int i) { return kArmorBase + kArmorSlots - 1 - i; }
+
+} // namespace
+
+std::vector<Slot> survivalSlots() {
+  std::vector<Slot> slots;
+  for (int i = 0; i < kArmorSlots; ++i) { // head first, like vanilla's InventoryMenu
+    slots.push_back(Slot{.index = armorFromHead(i), .x = 8, .y = 8 + i * kSlotPitch, .kind = SlotKind::Armor});
+  }
+  addStorageRows(slots, 8, 84);
+  addHotbarRow(slots, 8, 142);
   slots.push_back(Slot{.index = kOffhand, .x = 77, .y = 62, .kind = SlotKind::Offhand});
   return slots;
 }
 
 std::vector<Slot> creativeInventorySlots() {
   std::vector<Slot> slots;
-  for (int i = 0; i < 4; ++i) { // head, chest, legs, feet in two columns (vanilla selectTab)
-    slots.push_back(Slot{.index = kArmorBase + 3 - i, .x = 54 + (i / 2) * 54, .y = 6 + (i % 2) * 27,
-                         .kind = SlotKind::Armor});
+  for (int i = 0; i < kArmorSlots; ++i) { // head, chest, legs, feet in two columns (vanilla selectTab)
+    slots.push_back(
+        Slot{.index = armorFromHead(i), .x = 54 + (i / 2) * 54, .y = 6 + (i % 2) * 27, .kind = SlotKind::Armor});
   }
-  for (int row = 0; row < 3; ++row) {
-    for (int col = 0; col < 9; ++col) {
-      slots.push_back(Slot{.index = 9 + col + row * 9, .x = 9 + col * 18, .y = 54 + row * 18, .kind = SlotKind::Storage});
-    }
-  }
-  for (int col = 0; col < 9; ++col) {
-    slots.push_back(Slot{.index = col, .x = 9 + col * 18, .y = 112, .kind = SlotKind::Hotbar});
-  }
+  addStorageRows(slots, 9, 54);
+  addHotbarRow(slots, 9, 112);
   slots.push_back(Slot{.index = kOffhand, .x = 35, .y = 20, .kind = SlotKind::Offhand});
   return slots;
 }
 
 std::vector<Slot> creativeHotbarSlots() {
   std::vector<Slot> slots;
-  for (int col = 0; col < 9; ++col) {
-    slots.push_back(Slot{.index = col, .x = 9 + col * 18, .y = 112, .kind = SlotKind::Hotbar});
-  }
+  addHotbarRow(slots, 9, 112);
   return slots;
 }
 
@@ -431,9 +442,7 @@ void creativeGridClick(Menu &menu, const ItemStack &item, int button, ClickType 
   } else if (!carried.empty()) {
     --carried.count;
   }
-  if (carried.empty()) {
-    carried = {};
-  }
+  carried.clearIfEmpty();
 }
 
 } // namespace inv

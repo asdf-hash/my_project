@@ -62,7 +62,8 @@ private:
 };
 
 // First-fit allocator of [offset, offset + size) ranges in a fixed-capacity buffer, with coalescing frees. Used for
-// the CPU-meshed quads (renderer.cpp), whose chunks come and go in arbitrary order.
+// the CPU-meshed quads (renderer.cpp), whose chunks come and go in arbitrary order, and for the edited-LOD page words
+// (lod_overrides.hpp PagePool).
 class RangeAllocator {
 public:
   explicit RangeAllocator(uint32_t capacity) : capacity_(capacity) { free_.emplace(0u, capacity); }
@@ -128,7 +129,7 @@ private:
 
 // What a remesh has to do on the GPU, in this order: retire, generate heights, allocate work, mesh.
 struct ChunkRemeshPlan {
-  bool fullRebuild = false;          // clear clusters, the quad buffer and the work slot pool first
+  bool fullRebuild = false;             // clear clusters, the quad buffer and the work slot pool first
   std::vector<uint32_t> retiredColumns; // column slots that left the clipmap (empty on a full rebuild)
   std::vector<uint32_t> newColumns;     // column slots that need generateHeights and work
 };

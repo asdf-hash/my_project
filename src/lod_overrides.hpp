@@ -3,11 +3,11 @@
 // Downsampled voxels of edited chunk columns for the GPU's LOD terrain. Each edited chunk column gets a mip
 // pyramid: level k holds the column at 2^k blocks per cell (32 >> k cells across, LOD 0..5), each cell merging its
 // 2x2x2 children: at every level any block beats air (thin builds survive every LOD), then the most common block wins
-// (ties prefer the lower id). Cells outside the stored
-// range follow the terrain the GPU generates there (Background). LOD 6 and 7 cells span several chunk columns and
-// are reduced from the level-5 cells under them, unedited ones from noise. The GPU replaces its own cells with these
-// pages and meshes them as voxels. Vulkan-free.
+// (ties prefer the lower id). Cells outside the stored range follow the terrain the GPU generates there
+// (Background). LOD 6 and 7 cells span several chunk columns and are reduced from the level-5 cells under them,
+// unedited ones from noise. The GPU replaces its own cells with these pages and meshes them as voxels. Vulkan-free.
 
+#include "chunk_slots.hpp"
 #include "cpu_chunk.hpp"
 
 #include <array>
@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -26,7 +25,9 @@ namespace lod {
 
 inline constexpr int kLevels = 8;       // LOD 0..7, as lod.hpp MAX_LOD
 inline constexpr int kColumnLevels = 6; // LOD 0..5: a chunk column is at least one cell wide
-inline constexpr int kPageHeight = CHUNK_SIZE; // cells per LOD chunk
+// LOD 5: one cell per chunk column; coarser cells span several.
+inline constexpr int kLastColumnLevel = kColumnLevels - 1;
+inline constexpr int kPageHeight = CHUNK_SIZE;           // cells per LOD chunk
 inline constexpr std::int32_t kHeightPageChunk = 0x1000; // chunkY of a footprint's height page (chunk_compute.slang)
 
 /**
@@ -40,7 +41,8 @@ std::uint16_t mode8(const std::array<std::uint16_t, 8> &ids, bool preferBlocks =
  * Terrain the GPU draws at a cell, from a surface height and dither (chunk_compute.slang columnCellHeight /
  * faceBlockType / selectBlockType): solid below floor(surface / scale) cells, ocean below sea level, else air.
  */
-std::uint16_t terrainCell(int lod, float surface, float dither, std::int32_t cellY, const cpuworld::TerrainBlockIds &ids);
+std::uint16_t terrainCell(int lod, float surface, float dither, std::int32_t cellY,
+                          const cpuworld::TerrainBlockIds &ids);
 
 // The GPU's terrain over one chunk column: surface height and dither per block column (corner samples per LOD).
 struct Background {
@@ -101,8 +103,8 @@ struct Page {
   std::int32_t cellZ = 0;
   std::int32_t chunkY = 0; // LOD chunk (32 cells) index
   int width = 0;
-  std::vector<std::uint16_t> ids;      // (y * width + z) * width + x
-  std::vector<std::int32_t> heights;   // height page (chunkY == kHeightPageChunk): column tops, z * width + x
+  std::vector<std::uint16_t> ids;    // (y * width + z) * width + x
+  std::vector<std::int32_t> heights; // height page (chunkY == kHeightPageChunk): column tops, z * width + x
 
   std::uint64_t key() const;
   /** Words as the GPU reads them: two ids per word (low half first), or one height per word. */
@@ -141,9 +143,12 @@ private:
     std::shared_ptr<const Pyramid> pyramid;
     std::uint64_t version = 0;
   };
-  static std::uint64_t columnKey(std::int32_t cx, std::int32_t cz) {
-    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32u) | static_cast<std::uint32_t>(cz);
-  }
+  /** Pyramids of the chunk columns inside the LOD tile at (tileX, tileZ). */
+  std::vector<const Pyramid *> pyramidsInTile(int lod, std::int32_t tileX, std::int32_t tileZ) const;
+  /** tilePages for LOD 0..5: each pyramid's own level, one page per LOD chunk of its stored range. */
+  std::vector<Page> columnLevelPages(int lod, const std::vector<const Pyramid *> &inside) const;
+  /** tilePages for LOD 6..7: one 1x1 page column per cell holding an edited chunk column. */
+  std::vector<Page> coarseLevelPages(int lod, const std::vector<const Pyramid *> &inside) const;
   /** Level-5 cell of any chunk column (its pyramid if edited, else noise). */
   std::uint16_t level5Cell(std::int32_t cx, std::int32_t cz, std::int32_t cellY) const;
   /** Cell at `lod` >= 5 covering chunk columns from (cx, cz), reduced recursively from level 5. */
@@ -155,8 +160,8 @@ private:
   mutable std::unordered_map<std::uint64_t, std::shared_ptr<const Background>> noiseCache; // unedited level-5 sources
 };
 
-// GPU side of the pages, Vulkan-free: page words in one pool (first-fit allocation, frees deferred until the GPU
-// is done with a frame), and the open-addressed index chunk_compute.slang findOverride probes.
+// GPU side of the pages, Vulkan-free: page words in one pool (first-fit RangeAllocator, frees deferred until the
+// GPU is done with a frame), and the open-addressed index chunk_compute.slang findOverride probes.
 struct IndexEntry {
   std::uint32_t keyLo = 0;
   std::uint32_t keyHi = 0;
@@ -197,12 +202,11 @@ private:
     std::uint32_t words;
     std::uint32_t width;
   };
-  std::uint32_t allocate(std::uint32_t words); // UINT32_MAX when full
-  void free(std::uint32_t offset, std::uint32_t words);
+  /** Whether one more page keeps the index at most half full (short probe chains). */
+  bool indexHasRoom() const { return pageCount + 1 <= maxIndex / 2; }
 
-  std::uint32_t capacity;
+  RangeAllocator wordRanges;
   std::uint32_t maxIndex;
-  std::map<std::uint32_t, std::uint32_t> freeRanges; // offset -> words
   std::unordered_map<std::uint32_t, std::vector<Allocation>> owners;
   std::vector<std::pair<std::uint64_t, std::vector<Allocation>>> deferred; // frame -> allocations to free
   std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> uploads;

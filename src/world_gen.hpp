@@ -25,8 +25,8 @@ std::string_view typeName(WorldType type);
 std::optional<WorldType> typeFromName(std::string_view name);
 
 /**
- * Material layering of a world type. Must match TRANSITION_HEIGHTS / TRANSITION_DITHER / TREE_MAX_GROUND_ACTIVE in
- * chunk_compute.slang (per variant) and SMOOTH_TRANSITION_* in slang.slang.
+ * Material layering of a world type. Must match TRANSITION_HEIGHTS / TRANSITION_DITHER in chunk_compute.slang (per
+ * variant) and TREE_MAX_GROUND_ACTIVE in chunk_compute_mc.slang; slang.slang gets them through the scene UBO.
  */
 struct Layers {
   std::array<std::int32_t, 3> heights; // tops of sand, grass, stone (snow above)

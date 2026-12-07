@@ -1,15 +1,56 @@
 // VulkanEngine: Vulkan instance, device, swapchain and frame-loop lifetime.
 #include "vulkan_engine.hpp"
 
+#include "game.hpp"
+
+namespace {
+
+bool environmentHas(const char *name) { return std::getenv(name) != nullptr; }
+
+/**
+ * Whether saved pipeline cache data was written for this GPU and driver.
+ *
+ * Checks the VkPipelineCacheHeaderVersionOne header (version, vendor ID, device ID, cache UUID). Drivers must
+ * ignore foreign data too, but some have not.
+ */
+bool pipelineCacheMatchesDevice(const std::vector<char> &data, const vk::PhysicalDeviceProperties &properties) {
+  if (data.size() < sizeof(VkPipelineCacheHeaderVersionOne)) {
+    return false;
+  }
+  VkPipelineCacheHeaderVersionOne header;
+  std::memcpy(&header, data.data(), sizeof(header));
+  return header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && header.vendorID == properties.vendorID &&
+         header.deviceID == properties.deviceID &&
+         std::memcmp(header.pipelineCacheUUID, properties.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
+}
+
+/**
+ * First name in `required` that no entry of `available` has.
+ *
+ * @param nameOf Name of an `available` entry.
+ * @return that name, or nullptr if all are available.
+ */
+template <typename Properties, typename NameOf>
+const char *firstMissing(const std::vector<const char *> &required, const std::vector<Properties> &available,
+                         NameOf nameOf) {
+  const auto missing = std::ranges::find_if(required, [&](const char *name) {
+    return std::ranges::none_of(available, [&](const Properties &entry) { return strcmp(nameOf(entry), name) == 0; });
+  });
+  return missing != required.end() ? *missing : nullptr;
+}
+
+} // namespace
+
 void VulkanEngine::run() {
   initWindow();
   initVulkan();
   // ENGINE_WORLD or a scripted test run opens that world directly; otherwise (or with ENGINE_MENU=1, testing) the
   // world screen picks one.
   const char *forceMenu = std::getenv("ENGINE_MENU");
-  if ((forceMenu == nullptr || forceMenu[0] != '1') &&
-      (std::getenv("ENGINE_WORLD") != nullptr || std::getenv("ENGINE_SPAWN") != nullptr ||
-       std::getenv("ENGINE_SCREENSHOT") != nullptr)) {
+  const bool menuForced = forceMenu != nullptr && forceMenu[0] == '1';
+  const bool scriptedRun =
+      environmentHas("ENGINE_WORLD") || environmentHas("ENGINE_SPAWN") || environmentHas("ENGINE_SCREENSHOT");
+  if (scriptedRun && !menuForced) {
     const char *name = std::getenv("ENGINE_WORLD");
     startWorld(worldselect::Choice{.name = name != nullptr && name[0] != '\0' ? name : "world",
                                    .create = environmentWorldInfo()});
@@ -17,7 +58,10 @@ void VulkanEngine::run() {
     worldMenu.emplace();
   }
   mainLoop();
-  saveWorld();
+  if (game) {
+    game->save();
+    game.reset(); // holds the world and the store
+  }
   pyramidBuilder.reset(); // its jobs read the store
   worldStore.reset(); // writes and joins (cpuWorld drops its reference with it)
   cleanup();
@@ -37,7 +81,9 @@ void VulkanEngine::initVulkan() {
   createGraphicsPipeline();
   createTaaPipeline();
   createOverlayPipeline();
+  createOutlinePipeline();
   createChunkComputeLayout();
+  createHzbPipelines();
   createCommandPool();
   createDepthResources();
   createTextureImages();
@@ -46,6 +92,7 @@ void VulkanEngine::initVulkan() {
   createTaaSampler();
   createBlockFaceBuffer();
   createUniformBuffers();
+  createInstanceBuffers();
   createChunkBuffers();
   createCpuChunkBuffers();
   createDescriptorPool();
@@ -61,22 +108,13 @@ void VulkanEngine::initVulkan() {
 
 void VulkanEngine::mainLoop() {
   using Clock = std::chrono::steady_clock;
+  constexpr double frameRateLimit = 144.0; // while the limit (L) is on
   constexpr auto frameDuration =
-      std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 144.0));
+      std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / frameRateLimit));
   auto nextFrame = Clock::now();
 
   while (!glfwWindowShouldClose(window)) {
-    if (gpuTimingEnabled) {
-      const auto now = std::chrono::steady_clock::now();
-      if (cpuFrameStart != std::chrono::steady_clock::time_point{}) {
-        const double frameMs = std::chrono::duration<double, std::milli>(now - cpuFrameStart).count();
-        cpuFrameSumMs += frameMs;
-        cpuFrameMaxMs = std::max(cpuFrameMaxMs, frameMs);
-        ++cpuFrameSamples;
-      }
-      cpuFrameStart = now;
-      cpuStageStart = now;
-    }
+    beginCpuFrameTiming();
     glfwPollEvents();
     markCpuStage(CPU_POLL);
     if (worldMenu && worldMenu->choice()) {
@@ -85,18 +123,12 @@ void VulkanEngine::mainLoop() {
       startWorld(choice);
     }
     drawFrame();
-    ++fpsWindowFrames;
-    const auto fpsNow = std::chrono::steady_clock::now();
-    const float fpsWindowSeconds = std::chrono::duration<float>(fpsNow - fpsWindowStart).count();
-    if (fpsWindowSeconds >= 0.5f) {
-      displayedFps = static_cast<float>(fpsWindowFrames) / fpsWindowSeconds;
-      fpsWindowFrames = 0;
-      fpsWindowStart = fpsNow;
-    }
+    countFrameForFps();
     if (fpsLimitEnabled) {
       nextFrame += frameDuration;
       std::this_thread::sleep_until(nextFrame);
 
+      // More than a frame behind (a hitch): restart the pacing instead of rushing to catch up.
       const auto now = Clock::now();
       if (now > nextFrame + frameDuration) {
         nextFrame = now;
@@ -107,6 +139,33 @@ void VulkanEngine::mainLoop() {
   }
 
   device.waitIdle();
+}
+
+void VulkanEngine::beginCpuFrameTiming() {
+  if (!gpuTimingEnabled) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (cpuFrameStart != std::chrono::steady_clock::time_point{}) {
+    const double frameMs = std::chrono::duration<double, std::milli>(now - cpuFrameStart).count();
+    cpuFrameSumMs += frameMs;
+    cpuFrameMaxMs = std::max(cpuFrameMaxMs, frameMs);
+    ++cpuFrameSamples;
+  }
+  cpuFrameStart = now;
+  cpuStageStart = now;
+}
+
+void VulkanEngine::countFrameForFps() {
+  constexpr float fpsWindowLengthSeconds = 0.5f;
+  ++fpsWindowFrames;
+  const auto now = std::chrono::steady_clock::now();
+  const float fpsWindowSeconds = std::chrono::duration<float>(now - fpsWindowStart).count();
+  if (fpsWindowSeconds >= fpsWindowLengthSeconds) {
+    displayedFps = static_cast<float>(fpsWindowFrames) / fpsWindowSeconds;
+    fpsWindowFrames = 0;
+    fpsWindowStart = now;
+  }
 }
 
 void VulkanEngine::destroySwapChainPipelines() {
@@ -206,6 +265,7 @@ void VulkanEngine::recreateSwapChain() {
     createGraphicsPipeline();
     createTaaPipeline();
     createOverlayPipeline();
+    createOutlinePipeline();
   }
   createDepthResources();
   createTaaDescriptorSets();
@@ -223,31 +283,21 @@ void VulkanEngine::createInstance() {
   if (enableValidationLayers) {
     requiredLayers.assign(validationLayers.begin(), validationLayers.end());
   }
-
-  auto layerProperties = context.enumerateInstanceLayerProperties();
-  auto unsupportedLayerIt = std::ranges::find_if(requiredLayers, [&layerProperties](auto const &requiredLayer) {
-    return std::ranges::none_of(layerProperties, [requiredLayer](auto const &layerProperty) {
-      return strcmp(layerProperty.layerName, requiredLayer) == 0;
-    });
-  });
-  if (unsupportedLayerIt != requiredLayers.end()) {
-    throw std::runtime_error("Required layer not supported: " + std::string(*unsupportedLayerIt));
+  const char *missingLayer = firstMissing(requiredLayers, context.enumerateInstanceLayerProperties(),
+                                          [](const vk::LayerProperties &layer) { return layer.layerName.data(); });
+  if (missingLayer != nullptr) {
+    throw std::runtime_error("Required layer not supported: " + std::string(missingLayer));
   }
 
-  auto requiredExtensions = getRequiredInstanceExtensions();
-
-  auto extensionProperties = context.enumerateInstanceExtensionProperties();
-  auto unsupportedPropertyIt =
-      std::ranges::find_if(requiredExtensions, [&extensionProperties](auto const &requiredExtension) {
-        return std::ranges::none_of(extensionProperties, [requiredExtension](auto const &extensionProperty) {
-          return strcmp(extensionProperty.extensionName, requiredExtension) == 0;
-        });
-      });
-  if (unsupportedPropertyIt != requiredExtensions.end()) {
-    throw std::runtime_error("Required extension not supported: " + std::string(*unsupportedPropertyIt));
+  const std::vector<const char *> requiredExtensions = getRequiredInstanceExtensions();
+  const char *missingExtension =
+      firstMissing(requiredExtensions, context.enumerateInstanceExtensionProperties(),
+                   [](const vk::ExtensionProperties &extension) { return extension.extensionName.data(); });
+  if (missingExtension != nullptr) {
+    throw std::runtime_error("Required extension not supported: " + std::string(missingExtension));
   }
 
-  vk::InstanceCreateInfo createInfo{.pApplicationInfo = &appInfo,
+  const vk::InstanceCreateInfo createInfo{.pApplicationInfo = &appInfo,
                                     .enabledLayerCount = static_cast<uint32_t>(requiredLayers.size()),
                                     .ppEnabledLayerNames = requiredLayers.data(),
                                     .enabledExtensionCount = static_cast<uint32_t>(requiredExtensions.size()),
@@ -256,84 +306,82 @@ void VulkanEngine::createInstance() {
 }
 
 void VulkanEngine::setupDebugMessenger() {
-  if (!enableValidationLayers)
+  if (!enableValidationLayers) {
     return;
+  }
 
-  vk::DebugUtilsMessageSeverityFlagsEXT severityFlags(vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
+  const vk::DebugUtilsMessageSeverityFlagsEXT severityFlags(vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning |
                                                       vk::DebugUtilsMessageSeverityFlagBitsEXT::eError);
-  vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags(vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
+  const vk::DebugUtilsMessageTypeFlagsEXT messageTypeFlags(vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
                                                      vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance |
                                                      vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation);
-  vk::DebugUtilsMessengerCreateInfoEXT debugUtilsMessengerCreateInfoEXT{
+  const vk::DebugUtilsMessengerCreateInfoEXT createInfo{
       .messageSeverity = severityFlags, .messageType = messageTypeFlags, .pfnUserCallback = &debugCallback};
-  debugMessenger = instance.createDebugUtilsMessengerEXT(debugUtilsMessengerCreateInfoEXT);
+  debugMessenger = instance.createDebugUtilsMessengerEXT(createInfo);
 }
 
 void VulkanEngine::createSurface() {
   VkSurfaceKHR rawSurface;
-  if (glfwCreateWindowSurface(*instance, window, nullptr, &rawSurface) != 0) {
+  if (glfwCreateWindowSurface(*instance, window, nullptr, &rawSurface) != VK_SUCCESS) {
     throw std::runtime_error("failed to create window surface!");
   }
   surface = vk::raii::SurfaceKHR(instance, rawSurface);
 }
 
+std::optional<uint32_t> VulkanEngine::findRenderQueueFamily(vk::raii::PhysicalDevice const &candidateDevice) const {
+  const std::vector<vk::QueueFamilyProperties> families = candidateDevice.getQueueFamilyProperties();
+  for (uint32_t familyIndex = 0; familyIndex < families.size(); ++familyIndex) {
+    const vk::QueueFlags flags = families[familyIndex].queueFlags;
+    if ((flags & vk::QueueFlagBits::eGraphics) && (flags & vk::QueueFlagBits::eCompute) &&
+        candidateDevice.getSurfaceSupportKHR(familyIndex, *surface)) {
+      return familyIndex;
+    }
+  }
+  return std::nullopt;
+}
+
 bool VulkanEngine::isDeviceSuitable(vk::raii::PhysicalDevice const &candidateDevice) {
-  bool supportsVulkan1_3 = candidateDevice.getProperties().apiVersion >= VK_API_VERSION_1_3;
+  const vk::PhysicalDeviceProperties properties = candidateDevice.getProperties();
+  const bool supportsVulkan1_3 = properties.apiVersion >= VK_API_VERSION_1_3;
+  const bool supportsGraphicsAndPresent = findRenderQueueFamily(candidateDevice).has_value();
 
-  auto queueFamilies = candidateDevice.getQueueFamilyProperties();
-  uint32_t familyIndex = 0;
-  bool supportsGraphicsAndPresent = std::ranges::any_of(
-      queueFamilies, [&candidateDevice, &surface = this->surface, &familyIndex](auto const &family) {
-        bool const suitable = (family.queueFlags & vk::QueueFlagBits::eGraphics) &&
-                              (family.queueFlags & vk::QueueFlagBits::eCompute) &&
-                              candidateDevice.getSurfaceSupportKHR(familyIndex, *surface);
-        familyIndex++;
-        return suitable;
-      });
+  const bool supportsAllRequiredExtensions =
+      firstMissing(requiredDeviceExtension, candidateDevice.enumerateDeviceExtensionProperties(),
+                   [](const vk::ExtensionProperties &extension) { return extension.extensionName.data(); }) == nullptr;
 
-  auto availableDeviceExtensions = candidateDevice.enumerateDeviceExtensionProperties();
-  bool supportsAllRequiredExtensions =
-      std::ranges::all_of(requiredDeviceExtension, [&availableDeviceExtensions](auto const &requiredDeviceExtension) {
-        return std::ranges::any_of(
-            availableDeviceExtensions, [requiredDeviceExtension](auto const &availableDeviceExtension) {
-              return strcmp(availableDeviceExtension.extensionName, requiredDeviceExtension) == 0;
-            });
-      });
+  // Everything createLogicalDevice enables.
+  const auto features =
+      candidateDevice.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
+                                   vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
+                                   vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
+                                   vk::PhysicalDeviceMeshShaderFeaturesEXT>();
+  const vk::PhysicalDeviceFeatures &core = features.get<vk::PhysicalDeviceFeatures2>().features;
+  const auto &vulkan11 = features.get<vk::PhysicalDeviceVulkan11Features>();
+  const auto &vulkan12 = features.get<vk::PhysicalDeviceVulkan12Features>();
+  const auto &vulkan13 = features.get<vk::PhysicalDeviceVulkan13Features>();
+  const auto &dynamicState = features.get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+  const auto &meshShader = features.get<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
+  const bool supportsRequiredFeatures =
+      core.samplerAnisotropy && core.shaderInt64 && core.shaderStorageImageArrayDynamicIndexing &&
+      core.fillModeNonSolid && core.independentBlend && vulkan11.shaderDrawParameters &&
+      vulkan12.runtimeDescriptorArray && vulkan12.descriptorBindingVariableDescriptorCount &&
+      vulkan12.descriptorBindingSampledImageUpdateAfterBind && vulkan12.shaderSampledImageArrayNonUniformIndexing &&
+      vulkan13.synchronization2 && vulkan13.dynamicRendering && dynamicState.extendedDynamicState &&
+      meshShader.taskShader && meshShader.meshShader;
 
-  auto features =
-      candidateDevice.template getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
-                                           vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
-                                           vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
-                                           vk::PhysicalDeviceMeshShaderFeaturesEXT>();
-  bool supportsRequiredFeatures =
-      features.template get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy &&
-      features.template get<vk::PhysicalDeviceFeatures2>().features.shaderInt64 &&
-      features.template get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageArrayDynamicIndexing &&
-      features.template get<vk::PhysicalDeviceFeatures2>().features.fillModeNonSolid &&
-      features.template get<vk::PhysicalDeviceFeatures2>().features.independentBlend &&
-      features.template get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters &&
-      features.template get<vk::PhysicalDeviceVulkan12Features>().runtimeDescriptorArray &&
-      features.template get<vk::PhysicalDeviceVulkan12Features>().descriptorBindingVariableDescriptorCount &&
-      features.template get<vk::PhysicalDeviceVulkan12Features>().descriptorBindingSampledImageUpdateAfterBind &&
-      features.template get<vk::PhysicalDeviceVulkan12Features>().shaderSampledImageArrayNonUniformIndexing &&
-      features.template get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
-      features.template get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>().extendedDynamicState &&
-      features.template get<vk::PhysicalDeviceMeshShaderFeaturesEXT>().meshShader;
   const auto sampleCount = static_cast<vk::SampleCountFlags>(RENDER_SAMPLE_COUNT);
-  const auto &limits = candidateDevice.getProperties().limits;
+  const vk::PhysicalDeviceLimits &limits = properties.limits;
   const bool supportsRenderSampleCount =
       (limits.framebufferColorSampleCounts & sampleCount) && (limits.framebufferDepthSampleCounts & sampleCount);
-  const auto motionFeatures = candidateDevice.getFormatProperties(MOTION_FORMAT).optimalTilingFeatures;
-  const auto requiredMotionFeatures =
-      vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage;
-  const bool supportsMotionFormat = (motionFeatures & requiredMotionFeatures) == requiredMotionFeatures;
-  const auto historyFeatures = candidateDevice.getFormatProperties(TAA_HISTORY_FORMAT).optimalTilingFeatures;
-  const auto requiredHistoryFeatures =
-      vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage;
-  const bool supportsHistoryFormat = (historyFeatures & requiredHistoryFeatures) == requiredHistoryFeatures;
+  const auto supportsColorTarget = [&candidateDevice](vk::Format format) {
+    const vk::FormatFeatureFlags required =
+        vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage;
+    return (candidateDevice.getFormatProperties(format).optimalTilingFeatures & required) == required;
+  };
 
   return supportsVulkan1_3 && supportsGraphicsAndPresent && supportsAllRequiredExtensions &&
-         supportsRequiredFeatures && supportsRenderSampleCount && supportsMotionFormat && supportsHistoryFormat;
+         supportsRequiredFeatures && supportsRenderSampleCount && supportsColorTarget(MOTION_FORMAT) &&
+         supportsColorTarget(TAA_HISTORY_FORMAT);
 }
 
 void VulkanEngine::pickPhysicalDevice() {
@@ -347,19 +395,11 @@ void VulkanEngine::pickPhysicalDevice() {
 }
 
 void VulkanEngine::createLogicalDevice() {
-  std::vector<vk::QueueFamilyProperties> queueFamilyProperties = physicalDevice.getQueueFamilyProperties();
-
-  for (uint32_t familyIndex = 0; familyIndex < queueFamilyProperties.size(); familyIndex++) {
-    if ((queueFamilyProperties[familyIndex].queueFlags & vk::QueueFlagBits::eGraphics) &&
-        (queueFamilyProperties[familyIndex].queueFlags & vk::QueueFlagBits::eCompute) &&
-        physicalDevice.getSurfaceSupportKHR(familyIndex, *surface)) {
-      queueIndex = familyIndex;
-      break;
-    }
-  }
-  if (queueIndex == ~0u) {
+  const std::optional<uint32_t> renderFamily = findRenderQueueFamily(physicalDevice);
+  if (!renderFamily) {
     throw std::runtime_error("Could not find a queue for graphics and present -> terminating");
   }
+  queueIndex = *renderFamily;
 
   vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
                      vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
@@ -380,10 +420,10 @@ void VulkanEngine::createLogicalDevice() {
           {.taskShader = true, .meshShader = true}              // vk::PhysicalDeviceMeshShaderFeaturesEXT
   };
 
-  float queuePriority = 0.5f;
-  vk::DeviceQueueCreateInfo deviceQueueCreateInfo{
+  const float queuePriority = 0.5f;
+  const vk::DeviceQueueCreateInfo deviceQueueCreateInfo{
       .queueFamilyIndex = queueIndex, .queueCount = 1, .pQueuePriorities = &queuePriority};
-  vk::DeviceCreateInfo deviceCreateInfo{.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
+  const vk::DeviceCreateInfo deviceCreateInfo{.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
                                         .queueCreateInfoCount = 1,
                                         .pQueueCreateInfos = &deviceQueueCreateInfo,
                                         .enabledExtensionCount =
@@ -540,11 +580,14 @@ vk::Extent2D VulkanEngine::chooseSwapExtent(vk::SurfaceCapabilitiesKHR const &ca
   if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
     return capabilities.currentExtent;
   }
-  int width, height;
+  int width = 0;
+  int height = 0;
   glfwGetFramebufferSize(window, &width, &height);
 
-  return {std::clamp<uint32_t>(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
-          std::clamp<uint32_t>(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height)};
+  return {std::clamp(static_cast<uint32_t>(width), capabilities.minImageExtent.width,
+                     capabilities.maxImageExtent.width),
+          std::clamp(static_cast<uint32_t>(height), capabilities.minImageExtent.height,
+                     capabilities.maxImageExtent.height)};
 }
 
 std::vector<const char *> VulkanEngine::getRequiredInstanceExtensions() {
@@ -562,10 +605,9 @@ std::vector<const char *> VulkanEngine::getRequiredInstanceExtensions() {
   return extensions;
 }
 
-VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanEngine::debugCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
-                                                      vk::DebugUtilsMessageTypeFlagsEXT type,
-                                                      const vk::DebugUtilsMessengerCallbackDataEXT *pCallbackData,
-                                                      void *) {
+VKAPI_ATTR vk::Bool32 VKAPI_CALL
+VulkanEngine::debugCallback(vk::DebugUtilsMessageSeverityFlagBitsEXT severity, vk::DebugUtilsMessageTypeFlagsEXT type,
+                            const vk::DebugUtilsMessengerCallbackDataEXT *pCallbackData, void * /*userData*/) {
   if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError ||
       severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning) {
     std::cerr << "validation layer: type " << to_string(type) << " msg: " << pCallbackData->pMessage << std::endl;
@@ -619,22 +661,25 @@ void VulkanEngine::collectGpuTimestamps() {
   if (now - gpuTimeWindowStart < std::chrono::seconds(1)) {
     return;
   }
+  // One report line, built with snprintf; appends stop once it is full.
   char line[512];
-  int length = std::snprintf(line, sizeof(line), "GPU ms (avg of %u frames): total %.3f |", gpuTimeSamples,
-                             gpuTimeSumsMs[0] / gpuTimeSamples);
-  for (uint32_t stamp = 1; stamp < GPU_TIMESTAMP_COUNT && length > 0 && length < static_cast<int>(sizeof(line));
-       ++stamp) {
-    length += std::snprintf(line + length, sizeof(line) - static_cast<size_t>(length), " %s %.3f",
-                            GPU_TIMESTAMP_NAMES[stamp], gpuTimeSumsMs[stamp] / gpuTimeSamples);
+  int length = 0;
+  const auto append = [&](const char *format, auto... arguments) {
+    if (length >= 0 && length < static_cast<int>(sizeof(line))) {
+      length += std::snprintf(line + length, sizeof(line) - static_cast<size_t>(length), format, arguments...);
+    }
+  };
+  append("GPU ms (avg of %u frames): total %.3f |", gpuTimeSamples, gpuTimeSumsMs[0] / gpuTimeSamples);
+  for (uint32_t stamp = 1; stamp < GPU_TIMESTAMP_COUNT; ++stamp) {
+    append(" %s %.3f", GPU_TIMESTAMP_NAMES[stamp], gpuTimeSumsMs[stamp] / gpuTimeSamples);
   }
   std::clog << line << '\n';
   if (cpuFrameSamples != 0u) {
-    length = std::snprintf(line, sizeof(line), "CPU ms (avg of %u frames): frame %.3f (max %.3f) |", cpuFrameSamples,
-                           cpuFrameSumMs / cpuFrameSamples, cpuFrameMaxMs);
-    for (uint32_t stage = 0; stage < CPU_TIMING_COUNT && length > 0 && length < static_cast<int>(sizeof(line));
-         ++stage) {
-      length += std::snprintf(line + length, sizeof(line) - static_cast<size_t>(length), " %s %.3f",
-                              CPU_TIMING_NAMES[stage], cpuTimeSumsMs[stage] / cpuFrameSamples);
+    length = 0;
+    append("CPU ms (avg of %u frames): frame %.3f (max %.3f) |", cpuFrameSamples, cpuFrameSumMs / cpuFrameSamples,
+           cpuFrameMaxMs);
+    for (uint32_t stage = 0; stage < CPU_TIMING_COUNT; ++stage) {
+      append(" %s %.3f", CPU_TIMING_NAMES[stage], cpuTimeSumsMs[stage] / cpuFrameSamples);
     }
     std::clog << line << '\n';
   }
@@ -654,18 +699,7 @@ void VulkanEngine::createPipelineCache() {
     file.seekg(0);
     file.read(data.data(), static_cast<std::streamsize>(data.size()));
   }
-  // Header version one: length, version, vendor ID, device ID, cache UUID. Data from another GPU or driver is
-  // dropped here (drivers must ignore it too, but some have not).
-  const vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
-  const auto readU32 = [&](size_t offset) {
-    uint32_t value;
-    std::memcpy(&value, data.data() + offset, sizeof(value));
-    return value;
-  };
-  constexpr size_t headerSize = 16u + VK_UUID_SIZE;
-  if (data.size() < headerSize || readU32(4) != static_cast<uint32_t>(vk::PipelineCacheHeaderVersion::eOne) ||
-      readU32(8) != properties.vendorID || readU32(12) != properties.deviceID ||
-      std::memcmp(data.data() + 16, properties.pipelineCacheUUID.data(), VK_UUID_SIZE) != 0) {
+  if (!pipelineCacheMatchesDevice(data, physicalDevice.getProperties())) {
     data.clear();
   }
   pipelineCache = vk::raii::PipelineCache(
@@ -705,7 +739,6 @@ std::vector<char> VulkanEngine::readFile(const std::string &filename) {
   }
   return buffer;
 }
-
 
 void Renderer::run() {
   VulkanEngine app;

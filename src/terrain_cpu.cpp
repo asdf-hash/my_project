@@ -1,8 +1,9 @@
 #include "terrain_cpu.hpp"
 
 #include "mc_terrain_cpu.hpp"
+#include "shaders/terrain_constants.hlsl"
+#include "shaders/vegetation_shared.hlsl"
 #include "simd.hpp"
-#include "vegetation.hpp"
 #include "world.hpp"
 #include "world_gen.hpp"
 
@@ -16,45 +17,8 @@ using simd::F8;
 using simd::I8;
 using simd::M8;
 
-constexpr float TERRAIN_MIN_HEIGHT = -400.0f;
-constexpr float TERRAIN_MAX_HEIGHT = 1100.0f;
-constexpr float MOUNTAIN_HEIGHT = 900.0f;
-constexpr float RANGE_WAVELENGTH = 9000.0f;
-constexpr float RANGE_HALF_WIDTH = 0.2f;
-constexpr float FOOTHILL_HALF_WIDTH = 0.42f;
-constexpr float FOOTHILL_SHARE = 0.18f;
-constexpr float REGION_WAVELENGTH = 16000.0f;
-constexpr float PEAK_WAVELENGTH = 1800.0f;
-constexpr float PLAINS_HEIGHT = 70.0f;
-constexpr float PLAINS_SCALE = 180.0f;
-constexpr float BEACH_LIFT = 2.0f; // see terrain_noise.hlsl
-constexpr float ELEVATION_BIAS = 35.0f + BEACH_LIFT * PLAINS_SCALE / PLAINS_HEIGHT;
-constexpr float LAND_FLOOR = 1.0f;
-constexpr float LAND_FLOOR_SMOOTHING = 4.0f;
-constexpr float COAST_BAND = kCoastBand;
-constexpr float HILL_WAVELENGTH = 380.0f;
-constexpr float HILL_HEIGHT = 32.0f;
-constexpr float HILL_SHORE_FADE = 48.0f;
-constexpr float ELEVATION_MAX = 253.0f;
-constexpr float SHELF_EXTENT = 70.0f;
-constexpr float SHELF_DEPTH = 30.0f;
-constexpr float SLOPE_EXTENT = 40.0f;
-constexpr float SLOPE_DEPTH = 200.0f;
-constexpr float ABYSS_DEPTH = 40.0f;
-constexpr float EROSION_AMPLITUDE = 128.0f;
-constexpr float EROSION_MAX_WAVELENGTH = 512.0f;
-constexpr float EROSION_MIN_WAVELENGTH = 4.0f;
-
-constexpr uint32_t SEED_ELEVATION = 0x1b873593u;
-constexpr uint32_t SEED_RANGES = 0xcc9e2d51u;
-constexpr uint32_t SEED_RANGE_REGIONS = 0x85ebca6bu;
-constexpr uint32_t SEED_PEAKS = 0xc2b2ae35u;
-constexpr uint32_t SEED_HILLS = 0xd3a2646cu;
-constexpr uint32_t SEED_EROSION = 0x27d4eb2fu;
-constexpr uint32_t SEED_EROSION_STEP = 0x165667b1u;
-constexpr uint32_t SEED_LAYER_STEP = 0x9e3779b9u;
-
-constexpr float TAU = 6.28318530718f;
+// Every tuning constant is shared with the shader (terrain_constants.hlsl), so the two cannot drift apart.
+using namespace terrain_noise;
 
 /** Broadcast a uint32 constant (bit pattern preserved) to all lanes. */
 I8 u32(uint32_t v) { return I8(static_cast<int32_t>(v)); }
@@ -107,10 +71,10 @@ F8 latticeSign(I8 cx, I8 cz, uint32_t seed) {
  */
 N3 binaryNoise(const V2 &p, float wavelength, uint32_t seed) {
   const F8 wl(wavelength);
-  const F8 gx = p.x / wl, gz = p.z / wl;      // lattice coords
+  const F8 gx = p.x / wl, gz = p.z / wl; // lattice coords
   const F8 fx = simd::floor(gx), fz = simd::floor(gz);
   const I8 cx = simd::toInt(fx), cz = simd::toInt(fz); // cell
-  const F8 tx = gx - fx, tz = gz - fz;        // position within the cell; ux/uz = quintic fade, dux/duz its slope
+  const F8 tx = gx - fx, tz = gz - fz; // position within the cell; ux/uz = quintic fade, dux/duz its slope
   const F8 ux = tx * tx * tx * (tx * (tx * 6.0f - 15.0f) + 10.0f);
   const F8 uz = tz * tz * tz * (tz * (tz * 6.0f - 15.0f) + 10.0f);
   const F8 dux = F8(30.0f) * tx * tx * (tx * (tx - 2.0f) + 1.0f);
@@ -164,10 +128,11 @@ void gradient(I8 h, F8 &gx, F8 &gz) {
   const M8 bit0 = ((h & I8(1)) == I8(1));
   const M8 bit1 = ((h & I8(2)) == I8(2));
   const M8 bit2 = ((h & I8(4)) == I8(4));
-  constexpr float D = 0.7071f;
   const F8 sign1 = simd::select(bit0, F8(-1.0f), F8(1.0f));
-  gx = simd::select(bit2, simd::select(bit0, F8(-D), F8(D)), simd::select(bit1, F8(0.0f), sign1));
-  gz = simd::select(bit2, simd::select(bit1, F8(-D), F8(D)), simd::select(bit1, sign1, F8(0.0f)));
+  const F8 diagonal(PERLIN_DIAGONAL);
+  const F8 negativeDiagonal(-PERLIN_DIAGONAL);
+  gx = simd::select(bit2, simd::select(bit0, negativeDiagonal, diagonal), simd::select(bit1, F8(0.0f), sign1));
+  gz = simd::select(bit2, simd::select(bit1, negativeDiagonal, diagonal), simd::select(bit1, sign1, F8(0.0f)));
 }
 
 /**
@@ -205,7 +170,7 @@ N3 perlinNoise(const V2 &p, float wavelength, uint32_t seed) {
       g00x + ux * (g10x - g00x) + uz * (g01x - g00x) + uxz * (g00x - g10x - g01x + g11x) + dux * (n10 - n00 + uz * k);
   const F8 gradZ =
       g00z + ux * (g10z - g00z) + uz * (g01z - g00z) + uxz * (g00z - g10z - g01z + g11z) + duz * (n01 - n00 + ux * k);
-  const F8 s(1.4142f);
+  const F8 s(PERLIN_SCALE);
   return {value * s, gradX / wl * s, gradZ / wl * s};
 }
 
@@ -232,12 +197,6 @@ N3 perlinFbm(const V2 &p, float wavelength, uint32_t octaves, uint32_t seed) {
   const F8 t(totalAmplitude);
   return {sum.v / t, sum.dx / t, sum.dz / t};
 }
-
-// Constants of sinCosPoly / expPoly / tanhPoly in terrain_noise.hlsl (Cody-Waite split of pi/2).
-constexpr float PIO2_1 = 1.5703125f;
-constexpr float PIO2_2 = 4.837512969970703125e-4f;
-constexpr float PIO2_3 = 7.54978995489188216e-8f;
-constexpr float TWO_OVER_PI = 0.636619772367581343f;
 
 /**
  * Polynomial sine and cosine (terrain_noise.hlsl sinCosPoly): reduce by pi/2, evaluate on the remainder, then fix
@@ -343,7 +302,7 @@ F8 erode(const V2 &p, F8 y, F8 gradX, F8 gradZ, F8 amplitude) {
     for (int corner = 0; corner < 4; ++corner) {
       const int ox = corner & 1, oz = corner >> 1; // corner offset within the cell
       const I8 h = hashCell(cellX + I8(ox), cellZ + I8(oz), seed);
-      const F8 phase = simd::toFloatUnsigned(simd::srl<8>(h)) * (TAU / 16777216.0f);
+      const F8 phase = simd::toFloatUnsigned(simd::srl<8>(h)) * (TAU / HASH_24_RANGE);
       const F8 dx = coordX - (flX + static_cast<float>(ox));
       const F8 dz = coordZ - (flZ + static_cast<float>(oz));
       sinCosPoly((acrossX * dx + acrossZ * dz) * TAU + phase, sines[corner], cosines[corner]);
@@ -463,7 +422,8 @@ N3 mountainRanges(const V2 &p) {
  */
 F8 sampleTerrainHeight(const V2 &p, F8 *outGradX = nullptr, F8 *outGradZ = nullptr) {
   F8 continentLayer;
-  const N3 elevation = layeredNoise(p, 4096.0f, 153.6f, 5u, SEED_ELEVATION, continentLayer);
+  const N3 elevation =
+      layeredNoise(p, ELEVATION_WAVELENGTH, ELEVATION_AMPLITUDE, ELEVATION_LAYERS, SEED_ELEVATION, continentLayer);
   const N3 base = baseProfile(elevation.v + F8(ELEVATION_BIAS));
   const N3 mountains = mountainRanges(p);
 
@@ -494,7 +454,9 @@ F8 sampleTerrainHeight(const V2 &p, F8 *outGradX = nullptr, F8 *outGradZ = nullp
   // Exact floor where landWeight = 1 by selection, as terrain_noise.hlsl (the GPU may reassociate the blend).
   const F8 surface =
       simd::select(landWeight >= F8(1.0f), floored, floored * landWeight + eroded * (F8(1.0f) - landWeight));
-  return simd::clamp(surface, TERRAIN_MIN_HEIGHT, TERRAIN_MAX_HEIGHT);
+  constexpr auto minHeight = static_cast<float>(world::kMinTerrainHeight);
+  constexpr auto maxHeight = static_cast<float>(world::kMaxTerrainHeight);
+  return simd::clamp(surface, minHeight, maxHeight);
 }
 
 /** Load 8 world block columns as float positions. */
@@ -530,18 +492,20 @@ void sampleDither8(const int32_t *worldX, const int32_t *worldZ, float *out) {
   const V2 p = positions(worldX, worldZ);
   const F8 wiggle = perlinFbm(p, world::kDitherWavelength, 2u, world::kSeedDither).v;
   const I8 h = hashCell(I8::load(worldX), I8::load(worldZ), world::kSeedDitherWhite);
-  const F8 speckle = simd::toFloatUnsigned(simd::srl<8>(h)) * (2.0f / 16777216.0f) - 1.0f;
+  const F8 speckle = simd::toFloatUnsigned(simd::srl<8>(h)) * (2.0f / HASH_24_RANGE) - 1.0f;
   simd::clamp(F8(0.65f) * wiggle + F8(0.35f) * speckle, -1.0f, 1.0f).store(out);
 }
 
 void sampleContinent8(const int32_t *worldX, const int32_t *worldZ, float *out) {
-  (F8(153.6f) * binaryNoise(positions(worldX, worldZ), 4096.0f, SEED_ELEVATION).v + F8(ELEVATION_BIAS)).store(out);
+  const F8 continentLayer =
+      F8(ELEVATION_AMPLITUDE) * binaryNoise(positions(worldX, worldZ), ELEVATION_WAVELENGTH, SEED_ELEVATION).v;
+  (continentLayer + F8(ELEVATION_BIAS)).store(out);
 }
 
 float sampleHeight(int32_t worldX, int32_t worldZ) {
-  int32_t xs[8], zs[8]; // worldX / worldZ broadcast to every lane
-  float out[8];
-  for (int i = 0; i < 8; ++i) {
+  int32_t xs[simd::kLanes], zs[simd::kLanes]; // worldX / worldZ broadcast to every lane
+  float out[simd::kLanes];
+  for (int i = 0; i < simd::kLanes; ++i) {
     xs[i] = worldX;
     zs[i] = worldZ;
   }

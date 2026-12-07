@@ -51,7 +51,7 @@ VEG_CONST uint SEED_BIOME_WARP = 0x5be0cd19u;
 VEG_CONST int TREE_CELL_SHIFT = 3;   // 8x8-block LOD cells (LOD 3 columns; the LOD 1-2 table's virtual cells)
 VEG_CONST int TREE_REGION_SHIFT = 5; // 32x32-block tree regions: one chunk column (CHUNK_SIZE)
 VEG_CONST int TREE_SLOTS = 16;       // candidate trees per region (4 x 4 hash keys)
-VEG_CONST int TREE_RADIUS = 2;     // widest canopy 5x5 (every style)
+VEG_CONST int TREE_RADIUS = 2;       // widest canopy 5x5 (every style)
 // Exclusive top of any tree above its ground: tallest trunk plus leaves (big: 10 + 2; conifer: 11 + 1 tip).
 VEG_CONST int TREE_MAX_ABOVE = 12;
 // Trunk ground band: above beach sand (world::kTransitionHeights[0] = 2) and below the lowest dithered grass / stone
@@ -79,9 +79,13 @@ VEG_CONST int TREE_BIOME_PLAINS = 2;
 VEG_CONST int TREE_BIOME_FOREST_SHARE = 100;
 VEG_CONST int TREE_BIOME_WOODLAND_SHARE = 150;
 /** Lowest keep chance (of 256) in a biome. */
-VEG_FN int treeBiomeMinChance(int biome) { return biome == TREE_BIOME_FOREST ? 150 : biome == TREE_BIOME_WOODLAND ? 20 : 0; }
+VEG_FN int treeBiomeMinChance(int biome) {
+  return biome == TREE_BIOME_FOREST ? 150 : biome == TREE_BIOME_WOODLAND ? 20 : 0;
+}
 /** Highest keep chance (of 256) in a biome. */
-VEG_FN int treeBiomeMaxChance(int biome) { return biome == TREE_BIOME_FOREST ? 256 : biome == TREE_BIOME_WOODLAND ? 130 : 10; }
+VEG_FN int treeBiomeMaxChance(int biome) {
+  return biome == TREE_BIOME_FOREST ? 256 : biome == TREE_BIOME_WOODLAND ? 130 : 10;
+}
 
 // Tree styles (shape bits 12-13), rolled per biome from shape bits 24-31. Trunks: round 4-7, big 6-10,
 // conifer 6-11 (tiered canopy from 2 blocks up), bush 1-2 (low clump).
@@ -89,8 +93,10 @@ VEG_CONST uint TREE_STYLE_ROUND = 0u;
 VEG_CONST uint TREE_STYLE_BIG = 1u;
 VEG_CONST uint TREE_STYLE_CONIFER = 2u;
 VEG_CONST uint TREE_STYLE_BUSH = 3u;
+VEG_CONST uint TREE_STYLE_SHIFT = 12u;
+VEG_CONST uint TREE_STYLE_MASK = 3u;
 /** Style bits (12-13) of a tree's shape. */
-VEG_FN uint treeStyle(uint shape) { return (shape >> 12u) & 3u; }
+VEG_FN uint treeStyle(uint shape) { return (shape >> TREE_STYLE_SHIFT) & TREE_STYLE_MASK; }
 /**
  * Style of a tree from its biome and a roll; thresholds a < b < c pick ROUND, BIG, CONIFER, else BUSH.
  *
@@ -152,7 +158,10 @@ VEG_FN int treeLeafLayerKind(uint style, int fromTop) {
     return fromTop == 0 ? TREE_LAYER_SMALL : fromTop == 1 ? TREE_LAYER_WIDE : TREE_LAYER_DIAMOND;
   }
   if (style == TREE_STYLE_BIG) {
-    return fromTop == 0 ? TREE_LAYER_PLUS : fromTop == 1 ? TREE_LAYER_SMALL : fromTop == 3 ? TREE_LAYER_FULL : TREE_LAYER_WIDE;
+    return fromTop == 0   ? TREE_LAYER_PLUS
+           : fromTop == 1 ? TREE_LAYER_SMALL
+           : fromTop == 3 ? TREE_LAYER_FULL
+                          : TREE_LAYER_WIDE;
   }
   return fromTop == 0 ? TREE_LAYER_PLUS : fromTop == 1 ? TREE_LAYER_SMALL : TREE_LAYER_WIDE;
 }
@@ -252,15 +261,18 @@ VEG_FN int treeChanceAt(int x, int z) { return treeChanceIn(treeBiomeAt(x, z), x
  */
 VEG_FN TreeInstance treeStyled(TreeInstance tree, uint h, int biome) {
   const uint style = treeStyleFor(biome, tree.shape >> 24u);
-  tree.shape = (tree.shape & ~(3u << 12u)) | (style << 12u);
+  tree.shape = (tree.shape & ~(TREE_STYLE_MASK << TREE_STYLE_SHIFT)) | (style << TREE_STYLE_SHIFT);
   tree.trunkHeight = treeTrunkHeightFor(style, (h >> 16u) & 0xffu);
   return tree;
 }
 
-/** Placement hash of a region's candidate slot (4x4 hash keys per region). */
-VEG_FN uint treeCandidateHash(int2 region, uint slot) {
-  return hashCell(int2(region.x * 4 + int(slot & 3u), region.y * 4 + int(slot >> 2u)), SEED_TREE);
+/** Hash key of a region's candidate slot (4x4 keys per region). */
+VEG_FN int2 treeCandidateKey(int2 region, uint slot) {
+  return int2(region.x * 4 + int(slot & 3u), region.y * 4 + int(slot >> 2u));
 }
+
+/** Placement hash of a region's candidate slot. */
+VEG_FN uint treeCandidateHash(int2 region, uint slot) { return hashCell(treeCandidateKey(region, slot), SEED_TREE); }
 
 /**
  * A region's candidate before the density check: position, trunk height and shape from hashes alone (ground 0),
@@ -279,7 +291,7 @@ VEG_FN TreeInstance treeCandidateUnfiltered(int2 region, uint slot) {
   tree.trunkZ = (region.y << TREE_REGION_SHIFT) + TREE_RADIUS + int((((h >> 8u) & 0xffu) * span) >> 8u);
   tree.ground = 0;
   tree.trunkHeight = 0;
-  tree.shape = hashCell(int2(region.x * 4 + int(slot & 3u), region.y * 4 + int(slot >> 2u)), SEED_LEAF);
+  tree.shape = hashCell(treeCandidateKey(region, slot), SEED_LEAF);
   return treeStyled(tree, h, TREE_BIOME_WOODLAND);
 }
 
@@ -426,9 +438,8 @@ VEG_FN uint treeLeafLayerMask(uint shape, int fromTop) {
 // ---- Coarse LODs (chunk_compute.slang computeTreeColumn) ----
 // Every LOD shows the same trees. LOD 1-4 downsample each tree's real leaves (treeCoarseLeaves, counted from
 // treeLeafLayerMask): LOD 1-2 keep its volume, LOD 3-4 its ground cover. LOD 5+: one leaf cell per tree whose
-// nested roll passes (chance TREE_CANOPY_AREA / scale^2, so
-// far forests keep the same ground cover). LOD 4+ re-derive candidates and judge slope from one sample at the column
-// centre.
+// nested roll passes (chance TREE_CANOPY_AREA / scale^2, so far forests keep the same ground cover). LOD 4+ re-derive
+// candidates and judge slope from one sample at the column centre.
 VEG_CONST int TREE_MAX_LOD = 7;
 VEG_CONST int TREE_DOWNSAMPLE_MAX_LOD = 4;
 VEG_CONST uint SEED_TREE_LOD = 0xa54ff53au;

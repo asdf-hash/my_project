@@ -3,7 +3,13 @@
 #include <GLFW/glfw3.h>
 
 #include <cmath>
-#include <glm/gtc/matrix_transform.hpp>
+#include <glm/ext/matrix_transform.hpp>
+
+namespace {
+
+constexpr float kMaxPitch = 89.0f; // degrees; short of straight up / down, where lookAt degenerates
+
+} // namespace
 
 void Camera::updateFront() {
   glm::vec3 direction;
@@ -50,7 +56,8 @@ void Camera::updateLook(GLFWwindow *window) {
   if (!captured || lookLocked) {
     return;
   }
-  double cursorX, cursorY;
+  double cursorX = 0.0;
+  double cursorY = 0.0;
   glfwGetCursorPos(window, &cursorX, &cursorY);
 
   if (firstMouse) {
@@ -65,7 +72,7 @@ void Camera::updateLook(GLFWwindow *window) {
   lastMouseY = cursorY;
 
   cameraYaw += static_cast<float>(yawDelta);
-  cameraPitch = glm::clamp(cameraPitch + static_cast<float>(pitchDelta), -89.f, 89.f);
+  cameraPitch = glm::clamp(cameraPitch + static_cast<float>(pitchDelta), -kMaxPitch, kMaxPitch);
 
   updateFront();
   // No recentering: GLFW_CURSOR_DISABLED already gives an unbounded virtual cursor, and on Wayland

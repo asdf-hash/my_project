@@ -58,9 +58,12 @@ using std::max;
 // ---------------------------------------------------------------------------------------------
 // ImprovedNoise (Ken Perlin's improved noise, Minecraft's gradient set)
 // ---------------------------------------------------------------------------------------------
-static const float MC_GRAD_X[16] = { 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f };
-static const float MC_GRAD_Y[16] = { 1.0f, 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f };
-static const float MC_GRAD_Z[16] = { 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, -1.0f };
+static const float MC_GRAD_X[16] = { 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f,
+                                     0.0f, 0.0f,  0.0f, 0.0f,  1.0f, 0.0f,  -1.0f, 0.0f };
+static const float MC_GRAD_Y[16] = { 1.0f, 1.0f,  -1.0f, -1.0f, 0.0f, 0.0f,  0.0f, 0.0f,
+                                     1.0f, -1.0f, 1.0f,  -1.0f, 1.0f, -1.0f, 1.0f, -1.0f };
+static const float MC_GRAD_Z[16] = { 0.0f, 0.0f, 0.0f,  0.0f,  1.0f, 1.0f, -1.0f, -1.0f,
+                                     1.0f, 1.0f, -1.0f, -1.0f, 0.0f, 1.0f, 0.0f,  -1.0f };
 
 // p[i & 255] of permutation table `table` (bytes packed 4 per uint)
 uint mcPerm(uint table, uint i) {
@@ -143,9 +146,9 @@ MC_NOINLINE float mcNormalNoise(uint noiseId, float px, float py, float pz) {
 // Vanilla evaluates these at x,z multiples of 4 (the cell corners / "quart" grid).
 // ---------------------------------------------------------------------------------------------
 struct McColumn {
-  float offset;   // overworld/offset  (= -0.50375 + spline)
-  float factor;   // overworld/factor
-  float jag;      // jaggedness * half_negative(jagged noise)
+  float offset; // overworld/offset (= -0.50375 + spline)
+  float factor; // overworld/factor
+  float jag;    // jaggedness * half_negative(jagged noise)
 };
 
 MC_NOINLINE McColumn mcColumnAt(int cellX, int cellZ) {
@@ -163,17 +166,17 @@ MC_NOINLINE McColumn mcColumnAt(int cellX, int cellZ) {
   si.continents = mcNormalNoise(MC_NOISE_CONTINENTALNESS, wx, 0.0f, wz);
   si.erosion = mcNormalNoise(MC_NOISE_EROSION, wx, 0.0f, wz);
   si.ridges = mcNormalNoise(MC_NOISE_RIDGE, wx, 0.0f, wz);
-  si.ridgesFolded = (abs(abs(si.ridges) - 0.6666667f) - 0.33333334f) * -3.0f;   // peaks & valleys
+  si.ridgesFolded = (abs(abs(si.ridges) - 0.6666667f) - 0.33333334f) * -3.0f; // peaks & valleys
 
   McColumn c;
   c.offset = MC_OFFSET_BASE + mcSplineOffset(si);
   c.factor = mcSplineFactor(si);
   c.jag = 0.0f;
   const float jaggedness = mcSplineJaggedness(si);
-  if (jaggedness != 0.0f) {                       // only high peaks pay for the 32 extra octaves
+  if (jaggedness != 0.0f) { // only high peaks pay for the 32 extra octaves
     const float j = mcNormalNoise(MC_NOISE_JAGGED, float(cellX * 4) * MC_JAGGED_XZ_SCALE, 0.0f,
                                   float(cellZ * 4) * MC_JAGGED_XZ_SCALE);
-    c.jag = jaggedness * (j > 0.0f ? j : j * 0.5f);   // half_negative
+    c.jag = jaggedness * (j > 0.0f ? j : j * 0.5f); // half_negative
   }
   return c;
 }
@@ -183,7 +186,8 @@ float mcSaturate(float v) { return clamp(v, 0.0f, 1.0f); }
 // final_density of a corner column at height y, minus the parts a heightmap cannot use:
 //   slide( 4 * quarter_negative((depth(y) + jag) * factor) )     [+ base_3d_noise, omitted]
 float mcColumnDensity(McColumn c, float y) {
-  const float g = MC_DEPTH_V0 + mcSaturate((y - MC_DEPTH_Y0) / (MC_DEPTH_Y1 - MC_DEPTH_Y0)) * (MC_DEPTH_V1 - MC_DEPTH_V0);
+  const float g =
+      MC_DEPTH_V0 + mcSaturate((y - MC_DEPTH_Y0) / (MC_DEPTH_Y1 - MC_DEPTH_Y0)) * (MC_DEPTH_V1 - MC_DEPTH_V0);
   float d = ((g + c.offset) + c.jag) * c.factor;
   d = (d > 0.0f ? d : d * 0.25f) * 4.0f;
 
@@ -195,14 +199,16 @@ float mcColumnDensity(McColumn c, float y) {
 
 // The four corner columns around a block column, with their bilinear weights.
 struct McCell {
-  McColumn col[4];   // (x0,z0) (x1,z0) (x0,z1) (x1,z1)
+  McColumn col[4]; // (x0,z0) (x1,z0) (x0,z1) (x1,z1)
   float w[4];
 };
 
 float mcCellDensity(McCell cell, float y) {
   float d = 0.0f;
   MC_UNROLL for (uint i = 0u; i < 4u; ++i) {
-    if (cell.w[i] > 0.0f) d += cell.w[i] * mcColumnDensity(cell.col[i], y);
+    if (cell.w[i] > 0.0f) {
+      d += cell.w[i] * mcColumnDensity(cell.col[i], y);
+    }
   }
   return d;
 }
@@ -225,7 +231,7 @@ McCell mcCellWeights(float vx, float vz, MC_OUT(int) cellX, MC_OUT(int) cellZ) {
   const float flz = floor(qz);
   cellX = int(flx);
   cellZ = int(flz);
-  const float fx = qx - flx;                    // position inside the cell, as vanilla's interpolator sees it
+  const float fx = qx - flx; // position inside the cell, as vanilla's interpolator sees it
   const float fz = qz - flz;
 
   McCell cell;
@@ -263,8 +269,12 @@ MC_NOINLINE float mcSurfaceYOfCell(McCell cell) {
   return yLo + 8.0f * dLo / max(dLo - dHi, 1e-9f);
 }
 
-/** Continuous Minecraft-space surface Y of a block column (blocks with y < result are solid). */
-float mcSurfaceY(float vx, float vz) {          // vx, vz: Minecraft-space block coordinates
+/**
+ * Continuous Minecraft-space surface Y of a block column (blocks with y < result are solid).
+ *
+ * @param vx, vz Minecraft-space block coordinates.
+ */
+float mcSurfaceY(float vx, float vz) {
   int cellX;
   int cellZ;
   McCell cell = mcCellWeights(vx, vz, cellX, cellZ);
@@ -308,3 +318,4 @@ float mcTerrainHeightGrad(int worldX, int worldZ, MC_OUT(float) gradX, MC_OUT(fl
 #undef MC_OUT
 #undef MC_NOINLINE
 #undef MC_LOOP
+#undef MC_UNROLL

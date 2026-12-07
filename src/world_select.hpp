@@ -41,7 +41,13 @@ public:
 private:
   enum Field { kName, kType, kSeed, kCreate, kFieldCount };
 
+  struct Lines;
+
+  void worldListKey(int key);
+  void createFormKey(int key);
   void createWorld();
+  void drawWorldList(Lines &lines) const;
+  void drawCreateForm(Lines &lines) const;
 
   std::vector<std::string> worlds;
   std::vector<std::string> descriptions;

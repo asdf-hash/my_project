@@ -11,9 +11,6 @@
 #include <cstdint>
 #include <exception>
 #include <mutex>
-
-// Testing (ENGINE_FORCE_LOD): GPU tiles are never finer than this LOD, the CPU square included.
-inline uint32_t gForcedMinLod = 0;
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -21,8 +18,11 @@ inline uint32_t gForcedMinLod = 0;
 #include <utility>
 #include <vector>
 
+// Testing (ENGINE_FORCE_LOD): GPU tiles are never finer than this LOD, the CPU square included.
+inline uint32_t gForcedMinLod = 0;
+
 // Clipmap tiles cover every point within this 3D distance of the camera. The border fog in fragMain is opaque before
-// it (renderer.cpp, ubo.viewRayScale.w).
+// it (writeSceneUniforms in renderer_frame.cpp, ubo.viewRayScale.w).
 inline constexpr float kClipmapRadius =
     static_cast<float>(world::kRenderDistance * CHUNK_SIZE * (1u << (MAX_LOD - 1u)));
 

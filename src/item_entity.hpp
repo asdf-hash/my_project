@@ -29,15 +29,15 @@ public:
   static constexpr int kThrowPickupDelay = 40; // thrown by the player
   static constexpr int kThrowMergeDelay = 40;  // thrown items merge after 2 seconds
   static constexpr double kTickSeconds = 1.0 / 20.0;
-  static constexpr double kHalfSize = 0.125;   // cube edge 0.25 m
+  static constexpr double kHalfSize = 0.125; // cube edge 0.25 m
   static constexpr double kSize = 2.0 * kHalfSize;
   static constexpr double kVolume = kSize * kSize * kSize;
-  static constexpr double kGravity = 16.0;       // m/s^2: vanilla's item gravity (0.04 blocks / tick^2)
+  static constexpr double kGravity = 16.0;        // m/s^2: vanilla's item gravity (0.04 blocks / tick^2)
   static constexpr double kWaterDensity = 1000.0; // kg/m^3
   static constexpr double kAirDensity = 1.2;
   static constexpr double kRestitution = 0.25;
   static constexpr double kFriction = 0.6;
-  static constexpr int kSleepTicks = 10;          // at rest this long: stop simulating until woken
+  static constexpr int kSleepTicks = 10;                 // at rest this long: stop simulating until woken
   static constexpr std::size_t kParallelThreshold = 512; // awake bodies below this tick on one thread
 
   enum Flags : std::uint8_t { kOnGround = 1, kInWater = 2, kAsleep = 4, kDead = 8 };
@@ -85,7 +85,7 @@ public:
    * @param pool Runs the per-body physics in parallel (null: this thread only).
    * @param collector The player, or null (spectator / no pickup).
    */
-  void tick(const collision::CellQuery &world, JobPool *pool, const Collector *collector);
+  template <collision::CellQuery World> void tick(const World &world, JobPool *pool, const Collector *collector);
 
   /**
    * Serialize the bodies whose center is in chunk column (cx, cz) (chunks `chunkSize` blocks wide).
@@ -121,12 +121,17 @@ public:
 
 private:
   /** One tick of rigid-body physics for body i (substepped). */
-  void physics(std::size_t i, const collision::CellQuery &world);
+  template <collision::CellQuery World> void physics(std::size_t i, const World &world);
   /** One substep: forces, integration, terrain contacts. @return whether any contact touched. */
-  bool substep(std::size_t i, double dt, const collision::CellQuery &world, bool &onGround, bool &inWater);
+  template <collision::CellQuery World>
+  bool substep(std::size_t i, double dt, const World &world, bool &onGround, bool &inWater);
   /** Whether a resting body is still held up by terrain (asleep re-check). */
-  bool supported(std::size_t i, const collision::CellQuery &world) const;
+  template <collision::CellQuery World> bool supported(std::size_t i, const World &world) const;
+  /** Center of body i inside a block (one was placed on it): pop it out through the nearest open side. */
+  template <collision::CellQuery World> void pushOutOfBlock(std::size_t i, const glm::ivec3 &cell, const World &world);
   void mergeNearby();
+  /** Move as much of body `from`'s stack into body `into` as fits; an emptied `from` dies and flies to `into`. */
+  void mergeStacks(std::size_t into, std::size_t from);
   void collect(const Collector &collector);
   void removeDead();
   void rebuildGrid();

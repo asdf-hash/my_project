@@ -13,7 +13,7 @@ namespace {
 using simd::I8;
 
 constexpr int32_t N = CHUNK_SIZE; // chunk edge, in blocks
-constexpr int32_t TILE = 8;      // cluster edge, in columns
+constexpr int32_t TILE = 8;       // cluster edge, in columns
 
 struct Int3 {
   int32_t x, y, z;
@@ -26,8 +26,35 @@ Int3 operator-(Int3 a, Int3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 constexpr Int3 kNormals[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 constexpr Int3 kU[6] = {{0, 0, 1}, {0, 0, 1}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0}};
 constexpr Int3 kV[6] = {{0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}};
+constexpr int32_t kCornerU[4] = {-1, 1, 1, -1}; // corner k's side along u (AO's corner order)
+constexpr int32_t kCornerV[4] = {-1, -1, 1, 1}; // corner k's side along v
+constexpr uint32_t kNormalPosX = 0;
+constexpr uint32_t kNormalPosY = 2;
+constexpr uint32_t kNormalNegY = 3;
+constexpr uint32_t kNormalNegZ = 5;
 // Cluster run order: +Y, -X, +X, -Z, +Z, -Y.
 constexpr uint32_t kRunNormals[6] = {2, 1, 0, 5, 4, 3};
+constexpr int32_t kTilesPerAxis = N / TILE;
+constexpr int32_t kTileColumns = TILE * TILE;
+constexpr uint32_t kBlockIdMask = gpu::QUAD_BLOCK_MASK;
+
+/** Whether faces in direction `normal` are top / bottom faces (greedy-merged per layer, not in vertical runs). */
+constexpr bool isHorizontal(uint32_t normal) { return normal == kNormalPosY || normal == kNormalNegY; }
+
+/** Which neighbor column a chunk-local coordinate of the padded area (-1..32) falls in: -1, 0 or 1. */
+constexpr int32_t neighborStep(int32_t p) { return p < 0 ? -1 : (p >= N ? 1 : 0); }
+
+/**
+ * Padded column bits from the solidity of three stacked chunks: bits 0..33 hold chunk-local y = -1..32 (the top cell
+ * of the chunk below, this chunk, the bottom cell of the chunk above).
+ */
+constexpr uint64_t padColumn(uint32_t below, uint32_t self, uint32_t above) {
+  return static_cast<uint64_t>(below >> 31u) | (static_cast<uint64_t>(self) << 1u) |
+         (static_cast<uint64_t>(above & 1u) << 33u);
+}
+
+// Bit loops here visit set bits lowest first with `y = std::countr_zero(bits); bits &= bits - 1u;` (tzcnt + blsr on
+// x86-64-v3): one iteration per face or layer, never per empty cell.
 
 /**
  * Pack one LOD 0 quad in chunk_compute.slang writeQuad's layout.
@@ -47,10 +74,14 @@ constexpr uint32_t kRunNormals[6] = {2, 1, 0, 5, 4, 3};
  */
 uint64_t packQuad(uint32_t x, uint32_t y, uint32_t z, uint32_t normalIndex, uint32_t ao, uint32_t blockType,
                   uint32_t length, uint32_t width, uint32_t cornerLight) {
-  uint32_t packed = (x & 0x1fu) | ((y & 0x1fu) << 5u) | ((z & 0x1fu) << 10u) | ((normalIndex & 0x7u) << 15u);
-  packed |= ao << 18u;
-  packed |= ((length - 1u) & 0x1fu) << 26u;
-  const uint32_t metadata = blockType | ((cornerLight & 0xffffu) << 10u) | (((width - 1u) & 0x7u) << 26u); // LOD 0
+  uint32_t packed = ((x & gpu::QUAD_CELL_MASK) << gpu::QUAD_X_SHIFT) |
+                    ((y & gpu::QUAD_CELL_MASK) << gpu::QUAD_Y_SHIFT) |
+                    ((z & gpu::QUAD_CELL_MASK) << gpu::QUAD_Z_SHIFT) |
+                    ((normalIndex & gpu::QUAD_NORMAL_MASK) << gpu::QUAD_NORMAL_SHIFT);
+  packed |= ao << gpu::QUAD_AO_SHIFT;
+  packed |= ((length - 1u) & gpu::QUAD_LENGTH_MASK) << gpu::QUAD_LENGTH_SHIFT;
+  const uint32_t metadata = blockType | ((cornerLight & gpu::QUAD_LIGHT_MASK) << gpu::QUAD_LIGHT_SHIFT) |
+                            (((width - 1u) & gpu::QUAD_WIDTH_MASK) << gpu::QUAD_WIDTH_SHIFT); // LOD 0
   return (static_cast<uint64_t>(metadata) << 32u) | packed;
 }
 
@@ -63,9 +94,11 @@ uint64_t packQuad(uint32_t x, uint32_t y, uint32_t z, uint32_t normalIndex, uint
  * @return the packed offset.
  */
 uint64_t packChunkOffset(int32_t cx, int32_t chunkY, int32_t cz) {
-  const uint64_t offsetX = static_cast<uint32_t>(cx * CHUNK_SIZE) & 0x00ffffffu;
-  const uint64_t offsetZ = static_cast<uint64_t>(static_cast<uint32_t>(cz * CHUNK_SIZE) & 0x00ffffffu) << 24u;
-  const uint64_t offsetY = static_cast<uint64_t>(static_cast<uint32_t>(chunkY) & 0x1fffu) << 48u;
+  const uint64_t offsetX = static_cast<uint32_t>(cx * CHUNK_SIZE) & gpu::CHUNK_OFFSET_XZ_MASK;
+  const uint64_t offsetZ = static_cast<uint64_t>(static_cast<uint32_t>(cz * CHUNK_SIZE) & gpu::CHUNK_OFFSET_XZ_MASK)
+                           << gpu::CHUNK_OFFSET_Z_SHIFT;
+  const uint64_t offsetY = static_cast<uint64_t>(static_cast<uint32_t>(chunkY) & gpu::CHUNK_OFFSET_Y_MASK)
+                           << gpu::CHUNK_OFFSET_Y_SHIFT;
   return offsetX | offsetZ | offsetY; // LOD 0
 }
 
@@ -97,6 +130,13 @@ struct PaddedMasks {
   I8 load(Int3 off, int32_t x, int32_t z) const {
     return I8::load(reinterpret_cast<const int32_t *>(&shifted[1 + off.y][(z + off.z + 1) * kPad + (x + off.x + 1)]));
   }
+
+  /** Store padded column `i` (padColumn bits) in all three shifts. */
+  void setColumn(int32_t i, uint64_t padded) {
+    shifted[0][i] = static_cast<uint32_t>(padded);
+    shifted[1][i] = static_cast<uint32_t>(padded >> 1u);
+    shifted[2][i] = static_cast<uint32_t>(padded >> 2u);
+  }
 };
 
 /**
@@ -108,9 +148,9 @@ struct PaddedMasks {
 void buildOceanMasks(const Neighborhood &nb, int32_t chunkY, PaddedMasks &masks) {
   const Column &center = nb.center();
   for (int32_t pz = -1; pz <= N; ++pz) { // px/pz: chunk-local coords over the padded area
-    const int32_t dz = pz < 0 ? -1 : (pz >= N ? 1 : 0); // dx/dz: which neighbor column, -1..1
+    const int32_t dz = neighborStep(pz);
     for (int32_t px = -1; px <= N; ++px) {
-      const int32_t dx = px < 0 ? -1 : (px >= N ? 1 : 0);
+      const int32_t dx = neighborStep(px);
       const Column *column = nb.columns[dz + 1][dx + 1];
       uint32_t below, self, above;
       if (column != nullptr) {
@@ -127,13 +167,7 @@ void buildOceanMasks(const Neighborhood &nb, int32_t chunkY, PaddedMasks &masks)
       } else {
         below = self = above = 0u;
       }
-      // y = -1..32 at bits 0..33: top cell of the chunk below, this chunk, bottom cell of the chunk above.
-      const uint64_t padded = static_cast<uint64_t>(below >> 31u) | (static_cast<uint64_t>(self) << 1u) |
-                              (static_cast<uint64_t>(above & 1u) << 33u);
-      const int32_t i = (pz + 1) * kPad + (px + 1);
-      masks.shifted[0][i] = static_cast<uint32_t>(padded);
-      masks.shifted[1][i] = static_cast<uint32_t>(padded >> 1u);
-      masks.shifted[2][i] = static_cast<uint32_t>(padded >> 2u);
+      masks.setColumn((pz + 1) * kPad + (px + 1), padColumn(below, self, above));
     }
   }
 }
@@ -142,14 +176,15 @@ void buildOceanMasks(const Neighborhood &nb, int32_t chunkY, PaddedMasks &masks)
  * Build PaddedMasks of opaque cells (Column::solid32; border heights where a neighbor isn't loaded).
  *
  * @param nb Neighborhood of the column being meshed.
- * @param chunkY Chunk y, in chunks. * @param opaque Receives the same bits unshifted, for computeSkyLight.
+ * @param chunkY Chunk y, in chunks.
+ * @param opaque Receives the same bits unshifted, for computeSkyLight.
  */
 void buildMasks(const Neighborhood &nb, int32_t chunkY, PaddedMasks &masks, PaddedOpaque &opaque) {
   const Column &center = nb.center();
   for (int32_t pz = -1; pz <= N; ++pz) { // px/pz: chunk-local coords over the padded area
-    const int32_t dz = pz < 0 ? -1 : (pz >= N ? 1 : 0); // dx/dz: which neighbor column, -1..1
+    const int32_t dz = neighborStep(pz);
     for (int32_t px = -1; px <= N; ++px) {
-      const int32_t dx = px < 0 ? -1 : (px >= N ? 1 : 0);
+      const int32_t dx = neighborStep(px);
       const Column *column = nb.columns[dz + 1][dx + 1];
       uint32_t below, self, above;
       if (column != nullptr) {
@@ -164,13 +199,9 @@ void buildMasks(const Neighborhood &nb, int32_t chunkY, PaddedMasks &masks, Padd
         self = Column::heightMask(h, chunkY);
         above = Column::heightMask(h, chunkY + 1);
       }
-      // y = -1..32 at bits 0..33: top cell of the chunk below, this chunk, bottom cell of the chunk above.
-      const uint64_t padded = static_cast<uint64_t>(below >> 31u) | (static_cast<uint64_t>(self) << 1u) |
-                              (static_cast<uint64_t>(above & 1u) << 33u);
+      const uint64_t padded = padColumn(below, self, above);
       const int32_t i = (pz + 1) * kPad + (px + 1);
-      masks.shifted[0][i] = static_cast<uint32_t>(padded);
-      masks.shifted[1][i] = static_cast<uint32_t>(padded >> 1u);
-      masks.shifted[2][i] = static_cast<uint32_t>(padded >> 2u);
+      masks.setColumn(i, padded);
       opaque[static_cast<size_t>(i)] = padded;
     }
   }
@@ -179,9 +210,9 @@ void buildMasks(const Neighborhood &nb, int32_t chunkY, PaddedMasks &masks, Padd
 // Face bits and AO bitplanes of one tile in one direction: for column c (z * 8 + x within the tile), bit y of
 // face[c] marks a face at cell y; corner k's AO value at that face is aoLo[k] bit y | aoHi[k] bit y << 1.
 struct TilePlanes {
-  std::array<uint32_t, 64> face;
-  std::array<std::array<uint32_t, 64>, 4> aoLo;
-  std::array<std::array<uint32_t, 64>, 4> aoHi;
+  std::array<uint32_t, kTileColumns> face;
+  std::array<std::array<uint32_t, kTileColumns>, 4> aoLo;
+  std::array<std::array<uint32_t, kTileColumns>, 4> aoHi;
   // Light context of the tile and direction last computed (computePlanes / computeOceanPlanes).
   const ChunkLight *light = nullptr;
   const PaddedMasks *opaque = nullptr;
@@ -320,6 +351,11 @@ struct TileBounds {
  */
 uint32_t emitHorizontal(const TilePlanes &planes, const VoxelChunk &voxels, uint32_t normal, int32_t tileX,
                         int32_t tileZ, std::vector<uint64_t> &quads, TileBounds &bounds) {
+  // Per column merge key: 0 = no face, else corner light << 32 | kKeyPresent | ao << 10 | block id, so equal keys
+  // merge.
+  constexpr uint32_t kKeyAoShift = 10;
+  constexpr uint32_t kKeyPresent = 1u << 19u;
+  constexpr uint32_t kKeyLightShift = 32;
   uint32_t layers = 0;
   for (const uint32_t f : planes.face) {
     layers |= f;
@@ -328,18 +364,17 @@ uint32_t emitHorizontal(const TilePlanes &planes, const VoxelChunk &voxels, uint
   while (layers != 0u) {
     const int32_t y = std::countr_zero(layers);
     layers &= layers - 1u;
-    // Per column: 0 = no face, else corner light << 32 | 1 << 19 | ao << 10 | block id, so equal keys merge.
-    std::array<uint64_t, 64> key{};
-    for (int32_t c = 0; c < 64; ++c) {
+    std::array<uint64_t, kTileColumns> key{};
+    for (int32_t c = 0; c < kTileColumns; ++c) {
       if ((planes.face[c] >> y) & 1u) {
         const uint32_t ao = planes.ao(c, y);
         const int32_t x = tileX * TILE + (c & 7);
         const int32_t z = tileZ * TILE + (c >> 3);
-        key[c] = (static_cast<uint64_t>(planes.lightAt(c, y)) << 32u) | (1u << 19u) | (ao << 10u) |
+        key[c] = (static_cast<uint64_t>(planes.lightAt(c, y)) << kKeyLightShift) | kKeyPresent | (ao << kKeyAoShift) |
                  voxels.ids[VoxelChunk::index(x, y, z)];
       }
     }
-    std::array<bool, 64> used{};
+    std::array<bool, kTileColumns> used{};
     for (int32_t row = 0; row < TILE; ++row) {
       for (int32_t col = 0; col < TILE; ++col) {
         const int32_t c = row * TILE + col;
@@ -347,8 +382,8 @@ uint32_t emitHorizontal(const TilePlanes &planes, const VoxelChunk &voxels, uint
           continue;
         }
         const uint64_t cellKey = key[c];
-        const uint32_t ao = static_cast<uint32_t>(cellKey >> 10u) & 0xffu;
-        const uint32_t light = static_cast<uint32_t>(cellKey >> 32u);
+        const uint32_t ao = static_cast<uint32_t>(cellKey >> kKeyAoShift) & gpu::QUAD_AO_MASK;
+        const uint32_t light = static_cast<uint32_t>(cellKey >> kKeyLightShift);
         uint32_t length = 1;
         if (aoConstantAlongU(ao) && lightConstantAlongU(light)) {
           while (col + static_cast<int32_t>(length) < TILE && key[c + length] == cellKey && !used[c + length]) {
@@ -380,10 +415,9 @@ uint32_t emitHorizontal(const TilePlanes &planes, const VoxelChunk &voxels, uint
         }
         const uint32_t x = static_cast<uint32_t>(tileX * TILE + col);
         // +Y faces extend toward -z from the written cell (faceV), -Y faces toward +z: write the far / near row.
-        const uint32_t z = static_cast<uint32_t>(tileZ * TILE + row) + (normal == 2u ? width - 1u : 0u);
-        quads.push_back(
-            packQuad(x, static_cast<uint32_t>(y), z, normal, ao, static_cast<uint32_t>(cellKey) & 0x3ffu, length, width,
-                     light));
+        const uint32_t z = static_cast<uint32_t>(tileZ * TILE + row) + (normal == kNormalPosY ? width - 1u : 0u);
+        const uint32_t block = static_cast<uint32_t>(cellKey) & kBlockIdMask;
+        quads.push_back(packQuad(x, static_cast<uint32_t>(y), z, normal, ao, block, length, width, light));
         ++count;
         bounds.add(y, y + 1);
       }
@@ -412,9 +446,9 @@ struct SideRun {
 uint32_t emitSide(const TilePlanes &planes, const VoxelChunk &voxels, uint32_t normal, int32_t tileX, int32_t tileZ,
                   std::vector<uint64_t> &quads, TileBounds &bounds) {
   // Runs per column; at most 16 per column in practice (alternating faces), bounded by 32.
-  std::array<std::array<SideRun, 32>, 64> runs;
-  std::array<uint8_t, 64> runCount{};
-  for (int32_t c = 0; c < 64; ++c) {
+  std::array<std::array<SideRun, N>, kTileColumns> runs;
+  std::array<uint8_t, kTileColumns> runCount{};
+  for (int32_t c = 0; c < kTileColumns; ++c) {
     uint32_t bits = planes.face[c];
     if (bits == 0u) {
       continue;
@@ -462,7 +496,7 @@ uint32_t emitSide(const TilePlanes &planes, const VoxelChunk &voxels, uint32_t n
   };
 
   uint32_t count = 0;
-  for (int32_t c = 0; c < 64; ++c) {
+  for (int32_t c = 0; c < kTileColumns; ++c) {
     const int32_t position = positionOf(c);
     for (uint32_t runIndex = 0; runIndex < runCount[c]; ++runIndex) {
       const SideRun &run = runs[c][runIndex];
@@ -508,7 +542,8 @@ bool opaqueAt(const PaddedMasks &masks, int32_t x, int32_t y, int32_t z) {
  */
 uint32_t cornerLight(const ChunkLight &light, const PaddedMasks &opaque, Int3 front, uint32_t normal) {
   if (light.allLit) {
-    return 0xffffu;
+    constexpr uint32_t kAllCornersLit = 0xffffu; // kMaxLight at all four corners
+    return kAllCornersLit;
   }
   const Int3 u = kU[normal];
   const Int3 v = kV[normal];
@@ -519,13 +554,11 @@ uint32_t cornerLight(const ChunkLight &light, const PaddedMasks &opaque, Int3 fr
   };
   /** Level of the cell at offset (du * u + dv * v) from front (0 when opaque). */
   const auto level = [&](int32_t du, int32_t dv) {
-    return isOpaque(du, dv) ? 0
-                            : static_cast<int32_t>(light.level(front.x + du * u.x + dv * v.x,
-                                                               front.y + du * u.y + dv * v.y,
-                                                               front.z + du * u.z + dv * v.z));
+    return isOpaque(du, dv)
+               ? 0
+               : static_cast<int32_t>(light.level(front.x + du * u.x + dv * v.x, front.y + du * u.y + dv * v.y,
+                                                  front.z + du * u.z + dv * v.z));
   };
-  static constexpr int32_t kCornerU[4] = {-1, 1, 1, -1};
-  static constexpr int32_t kCornerV[4] = {-1, -1, 1, 1};
   const int32_t center = level(0, 0);
   /** A sample, with 0 replaced by the front's level. */
   const auto orCenter = [&](int32_t sample) { return sample == 0 ? center : sample; };
@@ -558,8 +591,8 @@ uint32_t TilePlanes::lightAt(int32_t c, int32_t y) const {
  * @return the id; from border heights (kBuriedTerrain / empty) where the neighbor isn't loaded.
  */
 uint16_t neighborId(const Neighborhood &nb, int32_t chunkY, int32_t x, int32_t y, int32_t z) {
-  const int32_t dx = x < 0 ? -1 : (x >= N ? 1 : 0);
-  const int32_t dz = z < 0 ? -1 : (z >= N ? 1 : 0);
+  const int32_t dx = neighborStep(x);
+  const int32_t dz = neighborStep(z);
   const int32_t worldY = chunkY * N + y;
   if (const Column *column = nb.columns[dz + 1][dx + 1]) {
     return column->blockId(x - dx * N, worldY, z - dz * N);
@@ -584,9 +617,10 @@ uint32_t vertexAo(bool a, bool b, bool corner) { return a && b ? 3u : uint32_t(a
  * @param bounds Grown to cover the emitted faces.
  * @return number of quads emitted.
  */
-uint32_t emitNonOpaque(const PaddedMasks &masks, const ChunkLight &light, const Neighborhood &nb, const VoxelChunk &voxels,
-                       const std::array<uint32_t, N * N> &nonOpaque, int32_t chunkY, uint32_t normal, int32_t tileX,
-                       int32_t tileZ, std::vector<uint64_t> &quads, TileBounds &bounds) {
+uint32_t emitNonOpaque(const PaddedMasks &masks, const ChunkLight &light, const Neighborhood &nb,
+                       const VoxelChunk &voxels, const std::array<uint32_t, N * N> &nonOpaque, int32_t chunkY,
+                       uint32_t normal, int32_t tileX, int32_t tileZ, std::vector<uint64_t> &quads,
+                       TileBounds &bounds) {
   const Int3 faceDir = kNormals[normal];
   const Int3 u = kU[normal];
   const Int3 v = kV[normal];
@@ -616,7 +650,7 @@ uint32_t emitNonOpaque(const PaddedMasks &masks, const ChunkLight &light, const 
         const uint32_t ao = vertexAo(u0, v0, at(zero - u - v)) | (vertexAo(u1, v0, at(u - v)) << 2u) |
                             (vertexAo(u1, v1, at(u + v)) << 4u) | (vertexAo(u0, v1, at(v - u)) << 6u);
         quads.push_back(packQuad(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z), normal,
-                                 ao, id & 0x3ffu, 1u, 1u, cornerLight(light, masks, outsideCell, normal)));
+                                 ao, id & kBlockIdMask, 1u, 1u, cornerLight(light, masks, outsideCell, normal)));
         ++count;
         bounds.add(y, y + 1);
       }
@@ -650,9 +684,9 @@ struct HeightPads {
 void buildHeightPads(const Neighborhood &nb, HeightPads &pads) {
   const Column &center = nb.center();
   for (int32_t pz = -1; pz <= N; ++pz) {
-    const int32_t dz = pz < 0 ? -1 : (pz >= N ? 1 : 0);
+    const int32_t dz = neighborStep(pz);
     for (int32_t px = -1; px <= N; ++px) {
-      const int32_t dx = px < 0 ? -1 : (px >= N ? 1 : 0);
+      const int32_t dx = neighborStep(px);
       const size_t i = static_cast<size_t>((pz + 1) * kPad + (px + 1));
       if (const Column *column = nb.columns[dz + 1][dx + 1]) {
         const int32_t lx = px - dx * N;
@@ -779,7 +813,9 @@ struct CornerShape {
 
 /** Place the corner of one configuration: the average midpoint of its inside / outside edges. */
 CornerShape cornerShape(uint32_t config) {
-  const auto inside = [&](int32_t i, int32_t j, int32_t k) { return ((config >> (i | (j << 1) | (k << 2))) & 1u) != 0u; };
+  const auto inside = [&](int32_t i, int32_t j, int32_t k) {
+    return ((config >> (i | (j << 1) | (k << 2))) & 1u) != 0u;
+  };
   float gx = 0.0f, gy = 0.0f, gz = 0.0f;
   for (int32_t i = 0; i < 2; ++i)
     for (int32_t j = 0; j < 2; ++j)
@@ -822,9 +858,6 @@ const std::array<CornerShape, 256> kCornerShapes = [] {
   return shapes;
 }();
 
-constexpr int32_t kCornerU[4] = {-1, 1, 1, -1}; // corner k's side along u (AO's corner order)
-constexpr int32_t kCornerV[4] = {-1, -1, 1, 1}; // corner k's side along v
-
 /** Corner k of the face of cell c in direction `normal`, as a lattice point. */
 Int3 faceCorner(Int3 c, uint32_t normal, uint32_t k) {
   const Int3 dir = kNormals[normal], u = kU[normal], v = kV[normal];
@@ -858,9 +891,9 @@ uint32_t cornerConfig(const PaddedOpaque &masks, int32_t lx, int32_t ly, int32_t
 bool buildFoliageMasks(const Neighborhood &nb, int32_t chunkY, PaddedOpaque &foliage) {
   bool any = false;
   for (int32_t pz = -1; pz <= N; ++pz) {
-    const int32_t dz = pz < 0 ? -1 : (pz >= N ? 1 : 0);
+    const int32_t dz = neighborStep(pz);
     for (int32_t px = -1; px <= N; ++px) {
-      const int32_t dx = px < 0 ? -1 : (px >= N ? 1 : 0);
+      const int32_t dx = neighborStep(px);
       const size_t index = static_cast<size_t>((pz + 1) * kPad + (px + 1));
       foliage[index] = 0;
       const Column *column = nb.columns[dz + 1][dx + 1];
@@ -910,7 +943,7 @@ void appendSmoothQuad(const std::array<Int3, 4> &fixedPositions, const std::arra
     return dx * dx + dy * dy + dz * dz;
   };
   // The index pattern splits along output corners 0-2; rotating by one splits along 1-3.
-  std::array<uint32_t, 4> order = normal == 0u || normal == 5u // flippedWinding in quad_decode.hlsl
+  std::array<uint32_t, 4> order = normal == kNormalPosX || normal == kNormalNegZ // flippedWinding in quad_decode.hlsl
                                       ? std::array<uint32_t, 4>{0, 3, 2, 1}
                                       : std::array<uint32_t, 4>{0, 1, 2, 3};
   if (distance2(1, 3) < distance2(0, 2)) {
@@ -945,18 +978,32 @@ struct CornerCache {
   }
 };
 
+// SmoothVertex::material: block id | face direction << kMaterialNormalShift.
+constexpr uint32_t kMaterialNormalShift = 10;
+// SmoothVertex::normalLight: skylight level << kNormalLightLevelShift above the packed normal.
+constexpr uint32_t kNormalLightLevelShift = 26;
+
+/** SmoothVertex::material of a face of block `id` in direction `normal`. */
+uint16_t smoothMaterial(uint16_t id, uint32_t normal) {
+  return static_cast<uint16_t>((id & kBlockIdMask) | (normal << kMaterialNormalShift));
+}
+
+/** Packed signed-byte normal (packNormal's layout) of an axis direction. */
+uint32_t axisNormal(Int3 dir) {
+  return snormByte(static_cast<float>(dir.x)) | (snormByte(static_cast<float>(dir.y)) << 8u) |
+         (snormByte(static_cast<float>(dir.z)) << 16u);
+}
+
 /**
- * Emit the smooth quads of the chunk: first the opaque faces (the faces computePlanes finds) on the density surface,
- * then the foliage faces (foliage next to air or ocean) on the binary foliage surface. 4 vertices per quad, no AO.
+ * Emit the smooth quads of the chunk's opaque faces (the faces computePlanes finds) on the density surface. 4
+ * vertices per quad, no AO.
  *
  * @param voxels The chunk's voxels (block ids of the faces).
- * @param foliage Padded foliage masks, or null when the neighborhood has none.
  * @param out Receives the vertices.
- * @return vertices of the opaque surface (the rest are foliage).
  */
-uint32_t emitSmooth(const PaddedMasks &masks, const PaddedOpaque &opaque, const HeightPads &pads,
-                    const PaddedOpaque *foliage, const ChunkLight &light, const VoxelChunk &voxels, int32_t chunkY,
-                    std::vector<SmoothVertex> &out) {
+void emitSmoothOpaque(const PaddedMasks &masks, const PaddedOpaque &opaque, const HeightPads &pads,
+                      const ChunkLight &light, const VoxelChunk &voxels, int32_t chunkY,
+                      std::vector<SmoothVertex> &out) {
   const int32_t baseY = chunkY * N;
   thread_local CornerCache cache;
   cache.begin();
@@ -964,8 +1011,7 @@ uint32_t emitSmooth(const PaddedMasks &masks, const PaddedOpaque &opaque, const 
   std::array<uint32_t, 4> words;
   for (uint32_t normal = 0; normal < 6u; ++normal) {
     const Int3 dir = kNormals[normal];
-    const uint32_t faceNormal = snormByte(static_cast<float>(dir.x)) | (snormByte(static_cast<float>(dir.y)) << 8u) |
-                                (snormByte(static_cast<float>(dir.z)) << 16u);
+    const uint32_t faceNormal = axisNormal(dir);
     for (int32_t z = 0; z < N; ++z) {
       for (int32_t x = 0; x < N; ++x) {
         const size_t i = static_cast<size_t>((z + 1) * kPad + (x + 1));
@@ -987,29 +1033,37 @@ uint32_t emitSmooth(const PaddedMasks &masks, const PaddedOpaque &opaque, const 
             }
             const SmoothCorner &corner = cache.corner[key];
             positions[k] = fixedPosition(lattice, corner.offset);
-            words[k] = corner.normal | (cornerLevel(sky, k) << 26u);
+            words[k] = corner.normal | (cornerLevel(sky, k) << kNormalLightLevelShift);
           }
-          appendSmoothQuad(positions, words, static_cast<uint16_t>((id & 0x3ffu) | (normal << 10u)), normal, out);
+          appendSmoothQuad(positions, words, smoothMaterial(id, normal), normal, out);
         }
       }
     }
   }
-  const uint32_t opaqueVertices = static_cast<uint32_t>(out.size());
-  if (foliage == nullptr) {
-    return opaqueVertices;
-  }
+}
 
+/**
+ * Emit the smooth quads of the chunk's foliage faces (foliage next to air or ocean) on the binary foliage surface. 4
+ * vertices per quad, no AO.
+ *
+ * @param foliage Padded foliage masks (buildFoliageMasks).
+ * @param voxels The chunk's voxels (block ids of the faces).
+ * @param out Receives the vertices.
+ */
+void emitSmoothFoliage(const PaddedMasks &masks, const PaddedOpaque &opaque, const PaddedOpaque &foliage,
+                       const ChunkLight &light, const VoxelChunk &voxels, std::vector<SmoothVertex> &out) {
+  std::array<Int3, 4> positions;
+  std::array<uint32_t, 4> words;
   for (uint32_t normal = 0; normal < 6u; ++normal) {
     const Int3 dir = kNormals[normal];
-    const uint32_t faceNormal = snormByte(static_cast<float>(dir.x)) | (snormByte(static_cast<float>(dir.y)) << 8u) |
-                                (snormByte(static_cast<float>(dir.z)) << 16u);
+    const uint32_t faceNormal = axisNormal(dir);
     for (int32_t z = 0; z < N; ++z) {
       for (int32_t x = 0; x < N; ++x) {
         const size_t i = static_cast<size_t>((z + 1) * kPad + (x + 1));
         const size_t neighbor = static_cast<size_t>((z + dir.z + 1) * kPad + (x + dir.x + 1));
-        const uint32_t self = static_cast<uint32_t>((*foliage)[i] >> 1u);
+        const uint32_t self = static_cast<uint32_t>(foliage[i] >> 1u);
         // Bit y = the cell at y + dir.y in the neighbor column (bits 0..33 hold cells -1..32).
-        const uint32_t covered = static_cast<uint32_t>(((*foliage)[neighbor] | opaque[neighbor]) >> (1 + dir.y));
+        const uint32_t covered = static_cast<uint32_t>((foliage[neighbor] | opaque[neighbor]) >> (1 + dir.y));
         uint32_t faces = self & ~covered;
         while (faces != 0u) {
           const int32_t y = std::countr_zero(faces);
@@ -1018,16 +1072,129 @@ uint32_t emitSmooth(const PaddedMasks &masks, const PaddedOpaque &opaque, const 
           const uint32_t sky = cornerLight(light, masks, {x + dir.x, y + dir.y, z + dir.z}, normal);
           for (uint32_t k = 0; k < 4; ++k) {
             const Int3 lattice = faceCorner({x, y, z}, normal, k);
-            const CornerShape &shape = kCornerShapes[cornerConfig(*foliage, lattice.x, lattice.y, lattice.z)];
+            const CornerShape &shape = kCornerShapes[cornerConfig(foliage, lattice.x, lattice.y, lattice.z)];
             positions[k] = fixedPosition(lattice, shape.offset);
-            words[k] = (shape.normal != 0u ? shape.normal : faceNormal) | (cornerLevel(sky, k) << 26u);
+            words[k] =
+                (shape.normal != 0u ? shape.normal : faceNormal) | (cornerLevel(sky, k) << kNormalLightLevelShift);
           }
-          appendSmoothQuad(positions, words, static_cast<uint16_t>((id & 0x3ffu) | (normal << 10u)), normal, out);
+          appendSmoothQuad(positions, words, smoothMaterial(id, normal), normal, out);
         }
       }
     }
   }
-  return opaqueVertices;
+}
+
+/**
+ * Mark the chunk's non-opaque cells other than ocean (foliage, glass), which the binary masks leave out.
+ *
+ * @param nonOpaque Receives, per column (z * N + x), bit y set for such a cell.
+ */
+void buildNonOpaqueColumns(const VoxelChunk &voxels, uint16_t oceanId, std::array<uint32_t, N * N> &nonOpaque) {
+  for (int32_t column = 0; column < N * N; ++column) {
+    uint32_t bits = 0;
+    for (int32_t y = 0; y < N; ++y) {
+      const uint16_t id = voxels.ids[static_cast<size_t>(column * N + y)];
+      bits |= (id != kAir && id != oceanId && !blocks::isOpaque(id) ? 1u : 0u) << y;
+    }
+    nonOpaque[static_cast<size_t>(column)] = bits;
+  }
+}
+
+/**
+ * Store a cluster's per-run quad counts and its bounds: the tile's columns, and vertically the extent of its faces
+ * (the whole chunk when it has none). boundsMax.w is left 0 (no cutout quads).
+ *
+ * @param tileOrigin World block coords of the tile's minimum corner (chunk y * N for y).
+ */
+void finishCluster(const std::array<uint32_t, gpu::RUNS_PER_CLUSTER> &counts, const TileBounds &bounds, Int3 tileOrigin,
+                   QuadCluster &cluster) {
+  cluster.counts01 = counts[0] | (counts[1] << 16u);
+  cluster.counts23 = counts[2] | (counts[3] << 16u);
+  cluster.counts45 = counts[4] | (counts[5] << 16u);
+  const bool empty = bounds.low > bounds.high;
+  const int32_t faceLow = empty ? 0 : bounds.low;
+  const int32_t faceHigh = empty ? N : bounds.high;
+  const float minX = static_cast<float>(tileOrigin.x);
+  const float minY = static_cast<float>(tileOrigin.y + faceLow);
+  const float minZ = static_cast<float>(tileOrigin.z);
+  cluster.boundsMin = {minX, minY, minZ, 0.0f};
+  cluster.boundsMax = {minX + TILE, minY + static_cast<float>(faceHigh - faceLow), minZ + TILE, 0.0f};
+}
+
+/** World block coords of tile (tileX, tileZ)'s minimum corner in chunk `chunkY` of `center`. */
+Int3 tileOrigin(const Column &center, int32_t chunkY, int32_t tileX, int32_t tileZ) {
+  return {center.cx * N + tileX * TILE, chunkY * N, center.cz * N + tileZ * TILE};
+}
+
+/**
+ * Mesh the opaque and cutout quads of every tile into `out.clusters`.
+ *
+ * @param nonOpaque Per column, the chunk's non-opaque cells (buildNonOpaqueColumns), or null when it has none.
+ */
+void meshOpaqueClusters(const Neighborhood &nb, int32_t chunkY, const PaddedMasks &masks, const ChunkLight &light,
+                        const std::array<uint32_t, N * N> *nonOpaque, ChunkMesh &out, std::vector<uint64_t> &quads) {
+  const Column &center = nb.center();
+  const VoxelChunk &voxels = *center.chunk(chunkY);
+  thread_local TilePlanes planes;
+  for (int32_t tileZ = 0; tileZ < kTilesPerAxis; ++tileZ) {
+    for (int32_t tileX = 0; tileX < kTilesPerAxis; ++tileX) {
+      QuadCluster &cluster = out.clusters[static_cast<size_t>(tileZ * kTilesPerAxis + tileX)];
+      cluster.base = static_cast<uint32_t>(quads.size());
+      std::array<uint32_t, gpu::RUNS_PER_CLUSTER> counts{};
+      TileBounds bounds;
+      uint32_t cutoutQuads = 0; // non-opaque (alpha cutout) quads, drawn by the cutout pass
+      for (uint32_t run = 0; run < gpu::RUNS_PER_CLUSTER; ++run) {
+        const uint32_t normal = kRunNormals[run];
+        computePlanes(masks, light, normal, tileX, tileZ, planes);
+        counts[run] = isHorizontal(normal) ? emitHorizontal(planes, voxels, normal, tileX, tileZ, quads, bounds)
+                                           : emitSide(planes, voxels, normal, tileX, tileZ, quads, bounds);
+        if (nonOpaque != nullptr) {
+          const uint32_t nonOpaqueCount =
+              emitNonOpaque(masks, light, nb, voxels, *nonOpaque, chunkY, normal, tileX, tileZ, quads, bounds);
+          counts[run] += nonOpaqueCount;
+          cutoutQuads += nonOpaqueCount;
+        }
+      }
+      finishCluster(counts, bounds, tileOrigin(center, chunkY, tileX, tileZ), cluster);
+      if (cutoutQuads != 0u) {
+        cluster.boundsMax.w = gpu::CLUSTER_HAS_CUTOUT;
+      }
+    }
+  }
+}
+
+/** Mesh the ocean faces of every tile into `out.translucentClusters`, after every opaque quad. */
+void meshOceanClusters(const Neighborhood &nb, int32_t chunkY, const PaddedMasks &masks, const ChunkLight &light,
+                       ChunkMesh &out, std::vector<uint64_t> &quads) {
+  const Column &center = nb.center();
+  const VoxelChunk &voxels = *center.chunk(chunkY);
+  thread_local PaddedMasks oceanMasks;
+  thread_local TilePlanes planes;
+  buildOceanMasks(nb, chunkY, oceanMasks);
+  for (int32_t tileZ = 0; tileZ < kTilesPerAxis; ++tileZ) {
+    for (int32_t tileX = 0; tileX < kTilesPerAxis; ++tileX) {
+      QuadCluster &cluster = out.translucentClusters[static_cast<size_t>(tileZ * kTilesPerAxis + tileX)];
+      cluster.base = static_cast<uint32_t>(quads.size());
+      std::array<uint32_t, gpu::RUNS_PER_CLUSTER> counts{};
+      TileBounds bounds;
+      for (uint32_t run = 0; run < gpu::RUNS_PER_CLUSTER; ++run) {
+        const uint32_t normal = kRunNormals[run];
+        computeOceanPlanes(masks, oceanMasks, light, normal, tileX, tileZ, planes);
+        counts[run] = isHorizontal(normal) ? emitHorizontal(planes, voxels, normal, tileX, tileZ, quads, bounds)
+                                           : emitSide(planes, voxels, normal, tileX, tileZ, quads, bounds);
+      }
+      finishCluster(counts, bounds, tileOrigin(center, chunkY, tileX, tileZ), cluster);
+    }
+  }
+}
+
+/** Whether any cell of the chunk is ocean. */
+bool hasOcean(const VoxelChunk &voxels) {
+  bool any = false;
+  for (const uint32_t bits : voxels.ocean) {
+    any = any || bits != 0u;
+  }
+  return any;
 }
 
 /**
@@ -1056,100 +1223,29 @@ void meshChunkInto(const Neighborhood &nb, int32_t chunkY, ChunkMesh &out, std::
   }
 
   thread_local PaddedMasks masks;
-  thread_local TilePlanes planes;
   thread_local PaddedOpaque paddedOpaque;
   buildMasks(nb, chunkY, masks, paddedOpaque);
   thread_local ChunkLight light;
   computeSkyLight(nb, chunkY, paddedOpaque, light);
-  thread_local std::array<uint32_t, N * N> nonOpaque; // per column, bit y = non-opaque, non-ocean cell
+  thread_local std::array<uint32_t, N * N> nonOpaque;
   const bool hasNonOpaque = voxels->nonOpaqueCount != 0;
   if (hasNonOpaque) {
-    for (int32_t column = 0; column < N * N; ++column) {
-      uint32_t bits = 0;
-      for (int32_t y = 0; y < N; ++y) {
-        const uint16_t id = voxels->ids[static_cast<size_t>(column * N + y)];
-        bits |= (id != kAir && id != center.oceanId && !blocks::isOpaque(id) ? 1u : 0u) << y;
-      }
-      nonOpaque[static_cast<size_t>(column)] = bits;
-    }
+    buildNonOpaqueColumns(*voxels, center.oceanId, nonOpaque);
   }
-
-  for (int32_t tileZ = 0; tileZ < N / TILE; ++tileZ) {
-    for (int32_t tileX = 0; tileX < N / TILE; ++tileX) {
-      QuadCluster &cluster = out.clusters[static_cast<size_t>(tileZ * 4 + tileX)];
-      cluster.base = static_cast<uint32_t>(quads.size());
-      std::array<uint32_t, 6> counts{};
-      TileBounds bounds;
-      uint32_t cutoutQuads = 0; // non-opaque (alpha cutout) quads, drawn by the cutout pass
-      for (int run = 0; run < 6; ++run) {
-        const uint32_t normal = kRunNormals[run];
-        computePlanes(masks, light, normal, tileX, tileZ, planes);
-        counts[run] = normal == 2u || normal == 3u
-                          ? emitHorizontal(planes, *voxels, normal, tileX, tileZ, quads, bounds)
-                          : emitSide(planes, *voxels, normal, tileX, tileZ, quads, bounds);
-        if (hasNonOpaque) {
-          const uint32_t nonOpaqueCount =
-              emitNonOpaque(masks, light, nb, *voxels, nonOpaque, chunkY, normal, tileX, tileZ, quads, bounds);
-          counts[run] += nonOpaqueCount;
-          cutoutQuads += nonOpaqueCount;
-        }
-      }
-      cluster.counts01 = counts[0] | (counts[1] << 16u);
-      cluster.counts23 = counts[2] | (counts[3] << 16u);
-      cluster.counts45 = counts[4] | (counts[5] << 16u);
-      const int32_t faceLow = bounds.low <= bounds.high ? bounds.low : 0;
-      const int32_t faceHigh = bounds.low <= bounds.high ? bounds.high : N;
-      const float minX = static_cast<float>(center.cx * N + tileX * TILE);
-      const float minY = static_cast<float>(chunkY * N + faceLow);
-      const float minZ = static_cast<float>(center.cz * N + tileZ * TILE);
-      cluster.boundsMin = {minX, minY, minZ, 0.0f};
-      // w: 1 when the cluster holds non-opaque quads (geometry_shared.hlsl CLUSTER_HAS_CUTOUT).
-      cluster.boundsMax = {minX + TILE, minY + static_cast<float>(faceHigh - faceLow), minZ + TILE,
-                           cutoutQuads != 0u ? 1.0f : 0.0f};
-    }
-  }
+  meshOpaqueClusters(nb, chunkY, masks, light, hasNonOpaque ? &nonOpaque : nullptr, out, quads);
 
   thread_local HeightPads pads;
   buildHeightPads(nb, pads);
   thread_local PaddedOpaque foliage;
   const bool hasFoliage = buildFoliageMasks(nb, chunkY, foliage);
-  out.smoothOpaqueVertices =
-      emitSmooth(masks, paddedOpaque, pads, hasFoliage ? &foliage : nullptr, light, *voxels, chunkY, smooth);
+  emitSmoothOpaque(masks, paddedOpaque, pads, light, *voxels, chunkY, smooth);
+  out.smoothOpaqueVertices = static_cast<uint32_t>(smooth.size());
+  if (hasFoliage) {
+    emitSmoothFoliage(masks, paddedOpaque, foliage, light, *voxels, smooth);
+  }
 
-  // Ocean faces into the translucent clusters, after every opaque quad.
-  bool hasOcean = false;
-  for (const uint32_t bits : voxels->ocean) {
-    hasOcean = hasOcean || bits != 0u;
-  }
-  if (!hasOcean) {
-    return; // translucentClusters stay zero (no quads)
-  }
-  thread_local PaddedMasks oceanMasks;
-  buildOceanMasks(nb, chunkY, oceanMasks);
-  for (int32_t tileZ = 0; tileZ < N / TILE; ++tileZ) {
-    for (int32_t tileX = 0; tileX < N / TILE; ++tileX) {
-      QuadCluster &cluster = out.translucentClusters[static_cast<size_t>(tileZ * 4 + tileX)];
-      cluster.base = static_cast<uint32_t>(quads.size());
-      std::array<uint32_t, 6> counts{};
-      TileBounds bounds;
-      for (int run = 0; run < 6; ++run) {
-        const uint32_t normal = kRunNormals[run];
-        computeOceanPlanes(masks, oceanMasks, light, normal, tileX, tileZ, planes);
-        counts[run] = normal == 2u || normal == 3u
-                          ? emitHorizontal(planes, *voxels, normal, tileX, tileZ, quads, bounds)
-                          : emitSide(planes, *voxels, normal, tileX, tileZ, quads, bounds);
-      }
-      cluster.counts01 = counts[0] | (counts[1] << 16u);
-      cluster.counts23 = counts[2] | (counts[3] << 16u);
-      cluster.counts45 = counts[4] | (counts[5] << 16u);
-      const int32_t faceLow = bounds.low <= bounds.high ? bounds.low : 0;
-      const int32_t faceHigh = bounds.low <= bounds.high ? bounds.high : N;
-      const float minX = static_cast<float>(center.cx * N + tileX * TILE);
-      const float minY = static_cast<float>(chunkY * N + faceLow);
-      const float minZ = static_cast<float>(center.cz * N + tileZ * TILE);
-      cluster.boundsMin = {minX, minY, minZ, 0.0f};
-      cluster.boundsMax = {minX + TILE, minY + static_cast<float>(faceHigh - faceLow), minZ + TILE, 0.0f};
-    }
+  if (hasOcean(*voxels)) { // else translucentClusters stay zero (no quads)
+    meshOceanClusters(nb, chunkY, masks, light, out, quads);
   }
 }
 

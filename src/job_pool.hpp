@@ -15,6 +15,9 @@
 
 class JobPool {
 public:
+  /** Work on the index range [begin, end). */
+  using RangeFunction = std::function<void(std::size_t begin, std::size_t end)>;
+
   explicit JobPool(unsigned threads) {
     for (unsigned i = 0; i < threads; ++i) {
       workers.emplace_back([this](std::stop_token stop) { workerMain(stop); });
@@ -36,7 +39,7 @@ public:
   /**
    * Run fn(begin, end) over [0, count) in chunks of `grain`, on the workers and this thread.
    */
-  void parallelFor(std::size_t count, std::size_t grain, const std::function<void(std::size_t, std::size_t)> &fn) {
+  void parallelFor(std::size_t count, std::size_t grain, const RangeFunction &fn) {
     grain = std::max<std::size_t>(grain, 1);
     if (workers.empty() || count <= grain) {
       if (count != 0) {
@@ -61,7 +64,7 @@ public:
   }
 
 private:
-  void runChunks(const std::function<void(std::size_t, std::size_t)> &fn, std::size_t count, std::size_t grain) {
+  void runChunks(const RangeFunction &fn, std::size_t count, std::size_t grain) {
     for (;;) {
       const std::size_t begin = next.fetch_add(grain, std::memory_order_relaxed);
       if (begin >= count) {
@@ -74,7 +77,7 @@ private:
   void workerMain(std::stop_token) {
     std::uint64_t seen = 0;
     for (;;) {
-      const std::function<void(std::size_t, std::size_t)> *fn;
+      const RangeFunction *fn;
       std::size_t count;
       std::size_t grain;
       {
@@ -101,7 +104,7 @@ private:
   std::mutex mutex;
   std::condition_variable start;
   std::condition_variable done;
-  const std::function<void(std::size_t, std::size_t)> *job = nullptr;
+  const RangeFunction *job = nullptr;
   std::size_t jobCount = 0;
   std::size_t jobGrain = 1;
   std::atomic<std::size_t> next{0};

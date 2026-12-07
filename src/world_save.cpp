@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <ranges>
 #include <utility>
 
 namespace save {
@@ -14,7 +15,15 @@ namespace {
 constexpr std::uint32_t kRegionMagic = 0x47525856u; // "VXRG"
 constexpr std::uint32_t kWorldMagic = 0x44575856u;  // "VXWD"
 constexpr std::uint32_t kLevelMagic = 0x564c5856u;  // "VXLV"
-constexpr std::uint32_t kLevelVersion = 2; // 2: + seeded
+constexpr std::uint32_t kLevelVersionWithSeeded = 2; // version 1 has no `seeded` byte
+constexpr std::uint32_t kLevelVersion = kLevelVersionWithSeeded;
+constexpr std::string_view kLevelFile = "level.dat";
+constexpr std::string_view kWorldFile = "world.dat";
+
+// Sanity limits that reject garbage counts before they turn into huge allocations.
+constexpr std::uint32_t kMaxSavedChunks = 4096;
+constexpr std::uint32_t kMaxSavedFlowCells = 1u << 20u;
+constexpr std::int32_t kMaxRunLength = 0xffff; // a run's count is stored as uint16
 
 std::optional<std::vector<std::uint8_t>> readFile(const std::filesystem::path &path) {
   std::ifstream file(path, std::ios::binary);
@@ -43,37 +52,72 @@ bool writeFileAtomic(const std::filesystem::path &path, const std::vector<std::u
   return !error;
 }
 
+/** Append `ids` as runs of equal ids: a run count, then (count, id) pairs. */
+void putRuns(Writer &out, const ChunkIds &ids) {
+  const std::size_t countAt = out.bytes.size();
+  out.put(std::uint32_t{0});
+  std::uint32_t runs = 0;
+  for (std::int32_t i = 0; i < cpuworld::kVoxelsPerChunk;) {
+    const std::uint16_t id = ids[static_cast<std::size_t>(i)];
+    std::int32_t end = i + 1;
+    while (end < cpuworld::kVoxelsPerChunk && end - i < kMaxRunLength && ids[static_cast<std::size_t>(end)] == id) {
+      ++end;
+    }
+    out.put(static_cast<std::uint16_t>(end - i));
+    out.put(id);
+    ++runs;
+    i = end;
+  }
+  out.putAt(countAt, runs);
+}
+
+/** Read putRuns' output into `ids`; false if the runs don't fill the chunk exactly. */
+bool getRuns(Reader &in, ChunkIds &ids) {
+  const auto runs = in.get<std::uint32_t>();
+  std::size_t filled = 0;
+  for (std::uint32_t r = 0; r < runs && in.ok; ++r) {
+    const auto count = in.get<std::uint16_t>();
+    const auto id = in.get<std::uint16_t>();
+    if (filled + count > ids.size()) {
+      return false;
+    }
+    std::fill_n(ids.begin() + static_cast<std::ptrdiff_t>(filled), count, id);
+    filled += count;
+  }
+  return filled == ids.size();
+}
+
+/** A not yet encoded column snapshot as a SavedColumn (what decodeColumn would return after encoding it). */
+SavedColumn copySnapshot(const cpuworld::Column &snapshot, std::vector<cpuworld::BlockXYZ> flow) {
+  SavedColumn column;
+  column.firstChunkY = snapshot.firstChunkY();
+  column.flow = std::move(flow);
+  for (std::int32_t chunkY = snapshot.firstChunkY(); chunkY < snapshot.chunkEnd(); ++chunkY) {
+    const cpuworld::VoxelChunk *chunk = snapshot.chunk(chunkY);
+    auto &out = column.chunks.emplace_back();
+    if (chunk != nullptr) {
+      out = std::make_unique<ChunkIds>(chunk->ids);
+    }
+  }
+  return column;
+}
+
 } // namespace
 
 std::vector<std::uint8_t> encodeColumn(const cpuworld::Column &column, const std::vector<cpuworld::BlockXYZ> &flow) {
   Writer out;
-  out.put(column.firstChunkY);
-  out.put(static_cast<std::uint32_t>(column.chunks.size()));
+  out.put(column.firstChunkY());
+  out.put(static_cast<std::uint32_t>(column.chunkEnd() - column.firstChunkY()));
   out.put(static_cast<std::uint32_t>(flow.size()));
   for (const cpuworld::BlockXYZ &cell : flow) {
     out.put(cell);
   }
-  for (const auto &chunk : column.chunks) {
+  for (std::int32_t chunkY = column.firstChunkY(); chunkY < column.chunkEnd(); ++chunkY) {
+    const cpuworld::VoxelChunk *chunk = column.chunk(chunkY);
     out.put(static_cast<std::uint8_t>(chunk != nullptr ? 1 : 0));
-    if (chunk == nullptr) {
-      continue;
+    if (chunk != nullptr) {
+      putRuns(out, chunk->ids); // terrain chunks are mostly a few long runs
     }
-    // Runs of equal ids: (count, id) pairs; terrain chunks are mostly a few long runs per column.
-    const std::size_t countAt = out.bytes.size();
-    out.put(std::uint32_t{0});
-    std::uint32_t runs = 0;
-    for (std::int32_t i = 0; i < cpuworld::kVoxelsPerChunk;) {
-      const std::uint16_t id = chunk->ids[static_cast<std::size_t>(i)];
-      std::int32_t end = i + 1;
-      while (end < cpuworld::kVoxelsPerChunk && end - i < 0xffff && chunk->ids[static_cast<std::size_t>(end)] == id) {
-        ++end;
-      }
-      out.put(static_cast<std::uint16_t>(end - i));
-      out.put(id);
-      ++runs;
-      i = end;
-    }
-    std::memcpy(out.bytes.data() + countAt, &runs, sizeof(runs));
   }
   return std::move(out.bytes);
 }
@@ -84,7 +128,7 @@ std::optional<SavedColumn> decodeColumn(const std::vector<std::uint8_t> &bytes) 
   column.firstChunkY = in.get<std::int32_t>();
   const auto chunkCount = in.get<std::uint32_t>();
   const auto flowCount = in.get<std::uint32_t>();
-  if (!in.ok || chunkCount > 4096 || flowCount > 1u << 20u) {
+  if (!in.ok || chunkCount > kMaxSavedChunks || flowCount > kMaxSavedFlowCells) {
     return std::nullopt;
   }
   column.flow.resize(flowCount);
@@ -96,19 +140,8 @@ std::optional<SavedColumn> decodeColumn(const std::vector<std::uint8_t> &bytes) 
     if (in.get<std::uint8_t>() == 0) {
       continue;
     }
-    chunk = std::make_unique<std::array<std::uint16_t, cpuworld::kVoxelsPerChunk>>();
-    const auto runs = in.get<std::uint32_t>();
-    std::size_t filled = 0;
-    for (std::uint32_t r = 0; r < runs && in.ok; ++r) {
-      const auto count = in.get<std::uint16_t>();
-      const auto id = in.get<std::uint16_t>();
-      if (filled + count > chunk->size()) {
-        return std::nullopt;
-      }
-      std::fill_n(chunk->begin() + static_cast<std::ptrdiff_t>(filled), count, id);
-      filled += count;
-    }
-    if (filled != chunk->size()) {
+    chunk = std::make_unique<ChunkIds>();
+    if (!getRuns(in, *chunk)) {
       return std::nullopt;
     }
   }
@@ -121,7 +154,7 @@ std::optional<SavedColumn> decodeColumn(const std::vector<std::uint8_t> &bytes) 
 std::filesystem::path worldDirectory(std::string_view name) { return std::filesystem::path("saves") / name; }
 
 std::optional<WorldInfo> readWorldInfo(const std::filesystem::path &directory) {
-  const auto bytes = readFile(directory / "level.dat");
+  const auto bytes = readFile(directory / kLevelFile);
   if (!bytes) {
     return std::nullopt;
   }
@@ -136,7 +169,7 @@ std::optional<WorldInfo> readWorldInfo(const std::filesystem::path &directory) {
   WorldInfo info;
   info.type = in.get<std::uint8_t>();
   info.seed = in.get<std::int64_t>();
-  info.seeded = version >= 2 ? in.get<std::uint8_t>() : 0u;
+  info.seeded = version >= kLevelVersionWithSeeded ? in.get<std::uint8_t>() : 0u;
   return in.ok ? std::optional<WorldInfo>(info) : std::nullopt;
 }
 
@@ -147,7 +180,7 @@ bool writeWorldInfo(const std::filesystem::path &directory, const WorldInfo &inf
   out.put(info.type);
   out.put(info.seed);
   out.put(info.seeded);
-  return writeFileAtomic(directory / "level.dat", out.bytes);
+  return writeFileAtomic(directory / kLevelFile, out.bytes);
 }
 
 std::vector<std::string> listWorlds() {
@@ -163,7 +196,7 @@ std::vector<std::string> listWorlds() {
 }
 
 WorldStore::WorldStore(std::filesystem::path directory) : dir(std::move(directory)) {
-  if (auto bytes = readFile(dir / "world.dat")) {
+  if (auto bytes = readFile(dir / kWorldFile)) {
     Reader in{.data = bytes->data(), .size = bytes->size()};
     if (in.get<std::uint32_t>() == kWorldMagic && in.get<std::uint32_t>() == kFormatVersion) {
       worldData = in.getBytes();
@@ -172,7 +205,7 @@ WorldStore::WorldStore(std::filesystem::path directory) : dir(std::move(director
       }
     }
     if (!worldData) {
-      std::cerr << "ignoring unreadable " << (dir / "world.dat").string() << '\n';
+      std::cerr << "ignoring unreadable " << (dir / kWorldFile).string() << '\n';
     }
   }
   writer = std::jthread([this](std::stop_token stop) { writerMain(stop); });
@@ -185,25 +218,28 @@ WorldStore::~WorldStore() {
 }
 
 std::filesystem::path WorldStore::regionPath(std::uint64_t key) const {
-  const auto rx = static_cast<std::int32_t>(key >> 32u);
-  const auto rz = static_cast<std::int32_t>(static_cast<std::uint32_t>(key));
+  const auto [rx, rz] = keyCoordinates(key);
   return dir / "region" / ("r." + std::to_string(rx) + "." + std::to_string(rz) + ".bin");
 }
 
 WorldStore::Region &WorldStore::region(std::int32_t cx, std::int32_t cz) {
   const std::uint64_t key = regionKey(cx, cz);
   auto [it, inserted] = regions.try_emplace(key);
-  if (!inserted) {
-    return it->second;
+  if (inserted) {
+    readRegion(key, it->second);
   }
+  return it->second;
+}
+
+void WorldStore::readRegion(std::uint64_t key, Region &target) const {
   const auto bytes = readFile(regionPath(key));
   if (!bytes) {
-    return it->second;
+    return;
   }
   Reader in{.data = bytes->data(), .size = bytes->size()};
   if (in.get<std::uint32_t>() != kRegionMagic || in.get<std::uint32_t>() != kFormatVersion) {
     std::cerr << "ignoring unreadable " << regionPath(key).string() << '\n';
-    return it->second;
+    return;
   }
   const auto count = in.get<std::uint32_t>();
   for (std::uint32_t i = 0; i < count && in.ok; ++i) {
@@ -213,13 +249,12 @@ WorldStore::Region &WorldStore::region(std::int32_t cx, std::int32_t cz) {
     entry.column = in.getBytes();
     entry.items = in.getBytes();
     if (in.ok) {
-      it->second.entries[columnKey(x, z)] = std::move(entry);
+      target.entries[columnKey(x, z)] = std::move(entry);
     }
   }
   if (!in.ok) {
     std::cerr << "truncated " << regionPath(key).string() << '\n';
   }
-  return it->second;
 }
 
 void WorldStore::storeColumn(std::shared_ptr<const cpuworld::Column> column, std::vector<cpuworld::BlockXYZ> flow) {
@@ -247,17 +282,7 @@ std::optional<SavedColumn> WorldStore::loadColumn(std::int32_t cx, std::int32_t 
     encoded = it->second.column;
   }
   if (snapshot != nullptr) {
-    // Not written yet: copy straight from the snapshot.
-    SavedColumn column;
-    column.firstChunkY = snapshot->firstChunkY;
-    column.flow = std::move(flow);
-    for (const auto &chunk : snapshot->chunks) {
-      auto &out = column.chunks.emplace_back();
-      if (chunk != nullptr) {
-        out = std::make_unique<std::array<std::uint16_t, cpuworld::kVoxelsPerChunk>>(chunk->ids);
-      }
-    }
-    return column;
+    return copySnapshot(*snapshot, std::move(flow)); // not written yet
   }
   if (encoded.empty()) {
     return std::nullopt; // items only
@@ -309,10 +334,10 @@ std::vector<std::array<std::int32_t, 2>> WorldStore::savedColumns() {
     }
   }
   std::vector<std::array<std::int32_t, 2>> columns;
-  for (const auto &[regionKey, region] : regions) {
-    for (const auto &[key, entry] : region.entries) {
+  for (const Region &loaded : regions | std::views::values) {
+    for (const auto &[key, entry] : loaded.entries) {
       if (entry.snapshot != nullptr || !entry.column.empty()) {
-        columns.push_back({static_cast<std::int32_t>(key >> 32u), static_cast<std::int32_t>(static_cast<std::uint32_t>(key))});
+        columns.push_back(keyCoordinates(key));
       }
     }
   }
@@ -366,75 +391,89 @@ void WorldStore::writerMain(std::stop_token stop) {
 
 void WorldStore::writeAll() {
   // Take the dirty regions' entries (snapshots stay shared, so the main thread keeps going), encode, write.
-  struct Pending {
-    std::uint64_t key;
-    std::vector<std::pair<std::uint64_t, Entry>> entries;
-  };
-  std::vector<Pending> pending;
+  std::vector<PendingRegion> pending;
   std::optional<std::vector<std::uint8_t>> world;
   {
     std::lock_guard lock(mutex);
-    for (auto &[key, region] : regions) {
-      if (!region.dirty) {
-        continue;
-      }
-      region.dirty = false;
-      Pending &out = pending.emplace_back(Pending{key, {}});
-      for (const auto &[entryKey, entry] : region.entries) {
-        out.entries.emplace_back(entryKey, entry);
-      }
-    }
+    pending = takeDirtyRegions();
     if (worldDataDirty) {
       worldDataDirty = false;
       world = worldData;
     }
   }
-  for (Pending &region : pending) {
-    Writer out;
-    out.put(kRegionMagic);
-    out.put(kFormatVersion);
-    const std::size_t countAt = out.bytes.size();
-    out.put(std::uint32_t{0});
-    std::uint32_t count = 0;
-    for (auto &[entryKey, entry] : region.entries) {
-      if (entry.snapshot != nullptr) {
-        entry.column = encodeColumn(*entry.snapshot, entry.flow);
-      }
-      if (entry.column.empty() && entry.items.empty()) {
-        continue;
-      }
-      out.put(static_cast<std::int32_t>(entryKey >> 32u));
-      out.put(static_cast<std::int32_t>(static_cast<std::uint32_t>(entryKey)));
-      out.putBytes(entry.column);
-      out.putBytes(entry.items);
-      ++count;
-    }
-    std::memcpy(out.bytes.data() + countAt, &count, sizeof(count));
-    if (!writeFileAtomic(regionPath(region.key), out.bytes)) {
-      std::cerr << "failed to write " << regionPath(region.key).string() << '\n';
-    }
-    // Swap written snapshots for their encoding (frees the voxels) unless a newer edit replaced them meanwhile.
-    std::lock_guard lock(mutex);
-    auto regionIt = regions.find(region.key);
-    if (regionIt == regions.end()) {
-      continue;
-    }
-    for (auto &[entryKey, entry] : region.entries) {
-      const auto it = regionIt->second.entries.find(entryKey);
-      if (it != regionIt->second.entries.end() && entry.snapshot != nullptr && it->second.snapshot == entry.snapshot) {
-        it->second.snapshot.reset();
-        it->second.column = std::move(entry.column);
-      }
-    }
+  for (PendingRegion &region : pending) {
+    writeRegion(region);
+    adoptEncodings(region);
   }
   if (world) {
-    Writer out;
-    out.put(kWorldMagic);
-    out.put(kFormatVersion);
-    out.putBytes(*world);
-    if (!writeFileAtomic(dir / "world.dat", out.bytes)) {
-      std::cerr << "failed to write " << (dir / "world.dat").string() << '\n';
+    writeWorldData(*world);
+  }
+}
+
+std::vector<WorldStore::PendingRegion> WorldStore::takeDirtyRegions() {
+  std::vector<PendingRegion> pending;
+  for (auto &[key, dirtyRegion] : regions) {
+    if (!dirtyRegion.dirty) {
+      continue;
     }
+    dirtyRegion.dirty = false;
+    PendingRegion &out = pending.emplace_back(PendingRegion{key, {}});
+    for (const auto &[entryKey, entry] : dirtyRegion.entries) {
+      out.entries.emplace_back(entryKey, entry);
+    }
+  }
+  return pending;
+}
+
+void WorldStore::writeRegion(PendingRegion &region) const {
+  Writer out;
+  out.put(kRegionMagic);
+  out.put(kFormatVersion);
+  const std::size_t countAt = out.bytes.size();
+  out.put(std::uint32_t{0});
+  std::uint32_t count = 0;
+  for (auto &[entryKey, entry] : region.entries) {
+    if (entry.snapshot != nullptr) {
+      entry.column = encodeColumn(*entry.snapshot, entry.flow);
+    }
+    if (entry.column.empty() && entry.items.empty()) {
+      continue;
+    }
+    const auto [cx, cz] = keyCoordinates(entryKey);
+    out.put(cx);
+    out.put(cz);
+    out.putBytes(entry.column);
+    out.putBytes(entry.items);
+    ++count;
+  }
+  out.putAt(countAt, count);
+  if (!writeFileAtomic(regionPath(region.key), out.bytes)) {
+    std::cerr << "failed to write " << regionPath(region.key).string() << '\n';
+  }
+}
+
+void WorldStore::adoptEncodings(PendingRegion &region) {
+  std::lock_guard lock(mutex);
+  const auto stored = regions.find(region.key);
+  if (stored == regions.end()) {
+    return;
+  }
+  for (auto &[entryKey, encoded] : region.entries) {
+    const auto it = stored->second.entries.find(entryKey);
+    if (it != stored->second.entries.end() && encoded.snapshot != nullptr && it->second.snapshot == encoded.snapshot) {
+      it->second.snapshot.reset();
+      it->second.column = std::move(encoded.column);
+    }
+  }
+}
+
+void WorldStore::writeWorldData(const std::vector<std::uint8_t> &data) const {
+  Writer out;
+  out.put(kWorldMagic);
+  out.put(kFormatVersion);
+  out.putBytes(data);
+  if (!writeFileAtomic(dir / kWorldFile, out.bytes)) {
+    std::cerr << "failed to write " << (dir / kWorldFile).string() << '\n';
   }
 }
 

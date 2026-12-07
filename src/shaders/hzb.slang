@@ -8,18 +8,11 @@
 //   hzbBuildHigh: a single group: mip 4 -> mips 5..last.
 // Texels outside a level (non-square or tiny pyramids) read as 1, the identity of farther().
 
-static const uint MAX_HZB_MIPS = 16u;  // MAX_HZB_MIPS in renderer.cpp
-static const uint LOW_MIPS = 5u;       // mips written by hzbBuildLow (HZB_LOW_MIPS in renderer.cpp)
-static const uint HIGH_SIDE = 64u;     // largest mip 5 hzbBuildHigh holds (mip 0 up to 2048, HZB_MAX_MIP0_SIDE)
+#include "gpu_shared.hlsl"
 
-struct HzbParams {
-  uint2 mip0Size;
-  uint2 depthSize;
-  uint mipCount;
-  // Reverse-Z depth of HZB_IGNORE_NEAR_DISTANCE (renderer.cpp): nearer samples store the far plane (0), so geometry
-  // right in front of the camera, which disoccludes fast, never culls anything.
-  float ignoreNearerDepth;
-};
+static const uint HIGH_SIDE = 64u; // largest mip 5 hzbBuildHigh holds (mip 0 up to 2048, HZB_MAX_MIP0_SIDE)
+static const uint LOW_GROUP_SIDE = 16u;      // hzbBuildLow: mip 0 texels per group side
+static const uint HIGH_GROUP_THREADS = 256u; // hzbBuildHigh's single group
 
 [[vk::push_constant]]
 ConstantBuffer<HzbParams> params;
@@ -77,33 +70,33 @@ float farthestDepth(uint2 texel) {
   return farthest;
 }
 
-groupshared float lowA[16 * 16];
-groupshared float lowB[8 * 8];
+groupshared float lowA[LOW_GROUP_SIDE * LOW_GROUP_SIDE];
+groupshared float lowB[(LOW_GROUP_SIDE / 2u) * (LOW_GROUP_SIDE / 2u)];
 
 /**
- * Builds mips 0..LOW_MIPS-1 from the scene depth, one thread per mip 0 texel.
+ * Builds mips 0..HZB_LOW_MIPS-1 from the scene depth, one thread per mip 0 texel.
  *
  * @param groupID 16x16 block of mip 0 this group reduces.
  * @param threadID Texel within the block.
  */
 [shader("compute")]
-[numthreads(16, 16, 1)]
+[numthreads(LOW_GROUP_SIDE, LOW_GROUP_SIDE, 1)]
 void hzbBuildLow(uint3 groupID: SV_GroupID, uint3 threadID: SV_GroupThreadID) {
   const uint2 t = threadID.xy;
-  const uint2 texel0 = groupID.xy * 16u + t;
+  const uint2 texel0 = groupID.xy * LOW_GROUP_SIDE + t;
   float m0 = NEAREST;
   if (all(texel0 < params.mip0Size)) {
     m0 = farthestDepth(texel0);
     Mips[0][texel0] = m0;
   }
-  lowA[t.y * 16u + t.x] = m0;
+  lowA[t.y * LOW_GROUP_SIDE + t.x] = m0;
   GroupMemoryBarrierWithGroupSync();
 
   // Mips 1..4 ping-pong between lowA (16x16 source, 4x4) and lowB (8x8, 2x2); row stride = the level's side.
   // Unrolled so mip indices are compile-time constants: no dynamic indexing of the image array.
-  uint side = 8u;
+  uint side = LOW_GROUP_SIDE / 2u;
   [unroll]
-  for (uint mip = 1u; mip < LOW_MIPS; ++mip) {
+  for (uint mip = 1u; mip < HZB_LOW_MIPS; ++mip) {
     if (all(t < side)) {
       const uint srcSide = side * 2u;
       const uint i = t.y * 2u * srcSide + t.x * 2u;
@@ -125,7 +118,7 @@ void hzbBuildLow(uint3 groupID: SV_GroupID, uint3 threadID: SV_GroupThreadID) {
   }
 }
 
-// Level `level` (>= LOW_MIPS) lives in highA when odd, highB when even, row stride = its width.
+// Level `level` (>= HZB_LOW_MIPS) lives in highA when odd, highB when even, row stride = its width.
 groupshared float highA[HIGH_SIDE * HIGH_SIDE];
 groupshared float highB[(HIGH_SIDE / 2u) * (HIGH_SIDE / 2u)];
 
@@ -140,43 +133,44 @@ float highRead(uint level, uint2 texel) {
 }
 
 /**
- * Builds mips LOW_MIPS..mipCount-1 in a single 256-thread group, from the last mip hzbBuildLow wrote.
+ * Builds mips HZB_LOW_MIPS..mipCount-1 in a single HIGH_GROUP_THREADS group, from the last mip hzbBuildLow wrote.
  *
  * @param threadID Lane within the group.
  */
 [shader("compute")]
-[numthreads(256, 1, 1)]
+[numthreads(HIGH_GROUP_THREADS, 1, 1)]
 void hzbBuildHigh(uint3 threadID: SV_GroupThreadID) {
   const uint lane = threadID.x;
   // First high mip from the last low one, read back from the image.
-  const uint2 size = mipSize(LOW_MIPS);
-  const uint2 srcSize = mipSize(LOW_MIPS - 1u);
-  for (uint i = lane; i < size.x * size.y; i += 256u) {
+  const uint2 size = mipSize(HZB_LOW_MIPS);
+  const uint2 srcSize = mipSize(HZB_LOW_MIPS - 1u);
+  for (uint i = lane; i < size.x * size.y; i += HIGH_GROUP_THREADS) {
     const uint2 texel = uint2(i % size.x, i / size.x);
     float v = NEAREST;
     [unroll]
     for (uint k = 0u; k < 4u; ++k) {
       const uint2 s = texel * 2u + uint2(k & 1u, k >> 1u);
       if (all(s < srcSize)) {
-        v = farther(v, Mips[LOW_MIPS - 1u][s]);
+        v = farther(v, Mips[HZB_LOW_MIPS - 1u][s]);
       }
     }
     highA[i] = v;
-    Mips[LOW_MIPS][texel] = v;
+    Mips[HZB_LOW_MIPS][texel] = v;
   }
   GroupMemoryBarrierWithGroupSync();
 
   [unroll]
-  for (uint mip = LOW_MIPS + 1u; mip < MAX_HZB_MIPS; ++mip) {
+  for (uint mip = HZB_LOW_MIPS + 1u; mip < MAX_HZB_MIPS; ++mip) {
     if (mip >= params.mipCount) {
       break;
     }
     const uint2 levelSize = mipSize(mip);
-    for (uint i = lane; i < levelSize.x * levelSize.y; i += 256u) {
+    for (uint i = lane; i < levelSize.x * levelSize.y; i += HIGH_GROUP_THREADS) {
       const uint2 texel = uint2(i % levelSize.x, i / levelSize.x);
       const uint2 src = texel * 2u;
-      const float v = farther(farther(highRead(mip - 1u, src), highRead(mip - 1u, src + uint2(1u, 0u))),
-                              farther(highRead(mip - 1u, src + uint2(0u, 1u)), highRead(mip - 1u, src + uint2(1u, 1u))));
+      const uint source = mip - 1u;
+      const float v = farther(farther(highRead(source, src), highRead(source, src + uint2(1u, 0u))),
+                              farther(highRead(source, src + uint2(0u, 1u)), highRead(source, src + uint2(1u, 1u))));
       if ((mip & 1u) != 0u) {
         highA[i] = v;
       } else {

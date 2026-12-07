@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shaders/gpu_constants.hlsl"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -15,7 +17,7 @@ inline constexpr std::size_t kFaceCount = 6;
 // Quads store the block ID in 10 bits. Bit 9 marks a non-opaque block (glass, leaves, ...): the binary mesher
 // only handles full opaque cubes, so opaque blocks use IDs 0-511 and non-opaque ones 512-1023.
 inline constexpr std::size_t kMaxBlockCount = 1024;
-inline constexpr std::uint16_t kNonOpaqueBit = 1u << 9;
+inline constexpr std::uint16_t kNonOpaqueBit = gpu::NON_OPAQUE_BIT;
 inline constexpr std::size_t kMaxOpaqueBlocks = kNonOpaqueBit;
 inline constexpr std::size_t kMaxNonOpaqueBlocks = kMaxBlockCount - kNonOpaqueBit;
 /** Whether block `id` is an opaque full cube (kNonOpaqueBit clear). */

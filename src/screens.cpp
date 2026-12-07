@@ -19,6 +19,16 @@ constexpr int kScrollY = 18;
 constexpr int kScrollHeight = 112;
 constexpr int kDestroyX = 173;
 constexpr int kDestroyY = 112;
+constexpr int kSlotSize = 18; // slot pitch and hit box; the item inside is kItemSize
+constexpr int kItemSize = 16;
+constexpr int kTabWidth = 26;
+constexpr int kTabHeight = 32;
+constexpr int kScrollerWidth = 14;
+constexpr std::size_t kMaxSearchLength = 50;
+
+constexpr int kLeftButton = 0;
+constexpr int kRightButton = 1;
+constexpr int kMiddleButton = 2;
 
 struct TabInfo {
   const char *title;
@@ -46,6 +56,12 @@ constexpr std::array<TabInfo, InventoryScreen::kTabCount> kTabs{{
 }};
 
 bool inside(double x, double y, int x0, int y0, int w, int h) { return x >= x0 && y >= y0 && x < x0 + w && y < y0 + h; }
+
+/** Top-left of creative grid cell `cell`'s item, relative to the image. */
+int gridCellX(int cell) { return kGridX + (cell % kGridColumns) * kSlotSize; }
+int gridCellY(int cell) { return kGridY + (cell / kGridColumns) * kSlotSize; }
+
+bool isPrintableAscii(unsigned codepoint) { return codepoint >= 32 && codepoint < 127; }
 
 std::string lower(std::string_view text) {
   std::string result(text);
@@ -109,7 +125,7 @@ void InventoryScreen::rebuildTabItems() {
   const std::string query = lower(search);
   for (const CreativeItem &item : catalog) {
     const bool listed = currentTab == kSearch ? lower(item.name).find(query) != std::string::npos
-                                              : item.category == kTabs[static_cast<size_t>(currentTab)].category;
+                                              : item.category == kTabs[static_cast<std::size_t>(currentTab)].category;
     if (listed) {
       tabItems.push_back(ItemStack{.block = item.block, .count = 1});
     }
@@ -120,7 +136,7 @@ std::optional<std::pair<int, int>> InventoryScreen::tabPosition(int tab) const {
   if (tab == kOpBlocks) {
     return std::nullopt; // vanilla hides it without operator permissions
   }
-  const TabInfo &info = kTabs[static_cast<size_t>(tab)];
+  const TabInfo &info = kTabs[static_cast<std::size_t>(tab)];
   const int x = info.column >= 5 ? imageWidth() - 27 * (7 - info.column) + 1 : 27 * info.column;
   const int y = info.top ? -28 : imageHeight() - 4;
   return std::pair{x, y};
@@ -133,7 +149,7 @@ bool InventoryScreen::canScroll() const { return itemTab() && gridRows() > kGrid
 ItemStack InventoryScreen::gridItem(int cell) const {
   const int extraRows = std::max(gridRows() - kGridRows, 0);
   const int rowOffset = static_cast<int>(std::lround(scrollOffset * static_cast<float>(extraRows)));
-  const size_t index = static_cast<size_t>(cell + rowOffset * kGridColumns);
+  const std::size_t index = static_cast<std::size_t>(cell + rowOffset * kGridColumns);
   return index < tabItems.size() ? tabItems[index] : ItemStack{};
 }
 
@@ -142,19 +158,19 @@ InventoryScreen::Hit InventoryScreen::hitTest(double x, double y) const {
   const double ly = y - top;
   const auto &slots = menu.slots();
   for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
-    const inv::Slot &slot = slots[static_cast<size_t>(i)];
-    if (inside(lx, ly, slot.x - 1, slot.y - 1, 18, 18)) {
+    const inv::Slot &slot = slots[static_cast<std::size_t>(i)];
+    if (inside(lx, ly, slot.x - 1, slot.y - 1, kSlotSize, kSlotSize)) {
       return Hit{.kind = Hit::Kind::Slot, .index = i};
     }
   }
   if (itemTab()) {
     for (int cell = 0; cell < kGridColumns * kGridRows; ++cell) {
-      if (inside(lx, ly, kGridX + (cell % kGridColumns) * 18 - 1, kGridY + (cell / kGridColumns) * 18 - 1, 18, 18)) {
+      if (inside(lx, ly, gridCellX(cell) - 1, gridCellY(cell) - 1, kSlotSize, kSlotSize)) {
         return Hit{.kind = Hit::Kind::Grid, .index = cell};
       }
     }
   }
-  if (creative && currentTab == kInventoryTab && inside(lx, ly, kDestroyX - 1, kDestroyY - 1, 18, 18)) {
+  if (creative && currentTab == kInventoryTab && inside(lx, ly, kDestroyX - 1, kDestroyY - 1, kSlotSize, kSlotSize)) {
     return Hit{.kind = Hit::Kind::Destroy};
   }
   if (!inside(lx, ly, 0, 0, imageWidth(), imageHeight())) {
@@ -180,25 +196,22 @@ void InventoryScreen::mouseMove(double x, double y) {
   }
 }
 
+std::optional<int> InventoryScreen::tabUnderMouse() const {
+  for (int tab = 0; tab < kTabCount; ++tab) {
+    const auto position = tabPosition(tab);
+    if (position && inside(mouseX - left, mouseY - top, position->first, position->second, kTabWidth, kTabHeight)) {
+      return tab;
+    }
+  }
+  return std::nullopt;
+}
+
 void InventoryScreen::mousePress(int button, bool shift, double seconds) {
-  if (button < 0 || button > 2 || dragMouseButton >= 0) {
+  if (button < kLeftButton || button > kMiddleButton || dragMouseButton >= 0) {
     return;
   }
-  if (creative) {
-    for (int tab = 0; tab < kTabCount; ++tab) {
-      const auto position = tabPosition(tab);
-      if (position && inside(mouseX - left, mouseY - top, position->first, position->second, 26, 32)) {
-        if (button == 0) {
-          selectTab(tab);
-        }
-        return;
-      }
-    }
-    if (canScroll() && button == 0 && inside(mouseX - left, mouseY - top, kScrollX, kScrollY, 14, kScrollHeight)) {
-      scrolling = true;
-      mouseMove(mouseX, mouseY);
-      return;
-    }
+  if (creative && pressCreativeChrome(button)) {
+    return;
   }
   const Hit hit = hitTest(mouseX, mouseY);
   const bool doubleClick = seconds - lastClickTime < kDoubleClickSeconds && lastClickButton == button &&
@@ -210,8 +223,8 @@ void InventoryScreen::mousePress(int button, bool shift, double seconds) {
   switch (hit.kind) {
   case Hit::Kind::Grid: {
     const ItemStack item = gridItem(hit.index);
-    inv::creativeGridClick(menu, item, button, button == 2 ? inv::ClickType::Clone : inv::ClickType::Pickup, shift,
-                           drop);
+    const inv::ClickType type = button == kMiddleButton ? inv::ClickType::Clone : inv::ClickType::Pickup;
+    inv::creativeGridClick(menu, item, button, type, shift, drop);
     return;
   }
   case Hit::Kind::Destroy:
@@ -225,45 +238,70 @@ void InventoryScreen::mousePress(int button, bool shift, double seconds) {
   default:
     break;
   }
-  const int slotId = hit.kind == Hit::Kind::Slot ? hit.index : inv::Menu::kOutside;
   if (menu.carried.empty()) {
-    if (hit.kind != Hit::Kind::Slot) {
-      return;
+    pressEmptyHanded(hit, button, shift, doubleClick);
+  } else {
+    pressCarrying(hit, button, doubleClick);
+  }
+}
+
+bool InventoryScreen::pressCreativeChrome(int button) {
+  if (const std::optional<int> tab = tabUnderMouse()) {
+    if (button == kLeftButton) {
+      selectTab(*tab);
     }
-    if (doubleClick && shift && button == 0 && hasLastQuickMoved) {
-      // Shift double-click: quick-move every stack of the last quick-moved item.
-      for (int i = 0; i < static_cast<int>(menu.slots().size()); ++i) {
-        const ItemStack &item = menu.slotItem(i);
-        if (!item.empty() && item.block == lastQuickMoved) {
-          menu.click(i, 0, inv::ClickType::QuickMove, creative, drop);
-        }
+    return true;
+  }
+  if (canScroll() && button == kLeftButton &&
+      inside(mouseX - left, mouseY - top, kScrollX, kScrollY, kScrollerWidth, kScrollHeight)) {
+    scrolling = true;
+    mouseMove(mouseX, mouseY);
+    return true;
+  }
+  return false;
+}
+
+void InventoryScreen::pressEmptyHanded(const Hit &hit, int button, bool shift, bool doubleClick) {
+  if (hit.kind != Hit::Kind::Slot) {
+    return;
+  }
+  if (doubleClick && shift && button == kLeftButton && hasLastQuickMoved) {
+    // Shift double-click: quick-move every stack of the last quick-moved item.
+    for (int i = 0; i < static_cast<int>(menu.slots().size()); ++i) {
+      const ItemStack &item = menu.slotItem(i);
+      if (!item.empty() && item.block == lastQuickMoved) {
+        menu.click(i, kLeftButton, inv::ClickType::QuickMove, creative, drop);
       }
-      return;
     }
+    return;
+  }
+  const int slotId = hit.index;
+  if (shift && button != kMiddleButton) {
     const ItemStack before = menu.slotItem(slotId);
-    if (shift && button != 2) {
-      lastQuickMoved = before.block;
-      hasLastQuickMoved = !before.empty();
-      menu.click(slotId, button, inv::ClickType::QuickMove, creative, drop);
-    } else if (button == 2) {
-      menu.click(slotId, button, inv::ClickType::Clone, creative, drop);
-    } else {
-      menu.click(slotId, button, inv::ClickType::Pickup, creative, drop);
-    }
+    lastQuickMoved = before.block;
+    hasLastQuickMoved = !before.empty();
+    menu.click(slotId, button, inv::ClickType::QuickMove, creative, drop);
+  } else if (button == kMiddleButton) {
+    menu.click(slotId, button, inv::ClickType::Clone, creative, drop);
+  } else {
+    menu.click(slotId, button, inv::ClickType::Pickup, creative, drop);
+  }
+}
+
+void InventoryScreen::pressCarrying(const Hit &hit, int button, bool doubleClick) {
+  const bool onSlot = hit.kind == Hit::Kind::Slot;
+  if (doubleClick && button == kLeftButton && onSlot) {
+    menu.click(hit.index, kLeftButton, inv::ClickType::PickupAll, creative, drop);
     return;
   }
-  if (doubleClick && button == 0 && hit.kind == Hit::Kind::Slot) {
-    menu.click(slotId, 0, inv::ClickType::PickupAll, creative, drop);
+  if (button == kMiddleButton && !creative) {
     return;
   }
-  if (button == 2 && !creative) {
-    return;
-  }
-  // Carried stack: start a drag; a release without spreading is an ordinary click on the pressed slot.
+  // Start a drag; a release without spreading is an ordinary click on the pressed slot.
   dragMouseButton = button;
   pressHit = hit;
   menu.beginDrag(button);
-  if (hit.kind == Hit::Kind::Slot) {
+  if (onSlot) {
     menu.dragOver(hit.index);
   }
 }
@@ -276,12 +314,12 @@ void InventoryScreen::mouseRelease(int button) {
     return;
   }
   dragMouseButton = -1;
-  if (menu.dragSlots().size() >= 1) {
-    menu.endDrag(creative, drop);
+  const bool spread = !menu.dragSlots().empty();
+  menu.endDrag(creative, drop); // with nothing dragged this just resets
+  if (spread) {
     return;
   }
-  menu.endDrag(creative, drop); // nothing dragged: just resets
-  if (button <= 1) {
+  if (button == kLeftButton || button == kRightButton) {
     const int slotId = pressHit.kind == Hit::Kind::Slot ? pressHit.index
                        : pressHit.kind == Hit::Kind::Outside ? inv::Menu::kOutside
                                                              : -1;
@@ -321,10 +359,11 @@ void InventoryScreen::offhandKey() {
 
 void InventoryScreen::dropKey(bool wholeStack) {
   const Hit hit = hitTest(mouseX, mouseY);
+  const int throwButton = wholeStack ? 1 : 0; // vanilla's Throw click: button 1 throws the whole stack
   if (hit.kind == Hit::Kind::Slot) {
-    menu.click(hit.index, wholeStack ? 1 : 0, inv::ClickType::Throw, creative, drop);
+    menu.click(hit.index, throwButton, inv::ClickType::Throw, creative, drop);
   } else if (hit.kind == Hit::Kind::Grid) {
-    inv::creativeGridClick(menu, gridItem(hit.index), wholeStack ? 1 : 0, inv::ClickType::Throw, false, drop);
+    inv::creativeGridClick(menu, gridItem(hit.index), throwButton, inv::ClickType::Throw, false, drop);
   }
 }
 
@@ -342,7 +381,7 @@ bool InventoryScreen::character(unsigned codepoint) {
     }
     return false;
   }
-  if (codepoint >= 32 && codepoint < 127 && search.size() < 50) {
+  if (isPrintableAscii(codepoint) && search.size() < kMaxSearchLength) {
     search.push_back(static_cast<char>(codepoint));
     scrollOffset = 0.0f;
     rebuildTabItems();
@@ -380,7 +419,7 @@ void InventoryScreen::drawCreativeChrome(Batch &batch, const Context &context, b
     if (!position) {
       continue;
     }
-    const TabInfo &info = kTabs[static_cast<size_t>(tab)];
+    const TabInfo &info = kTabs[static_cast<std::size_t>(tab)];
     const std::string sprite = std::string("sprites/container/creative_inventory/tab_") +
                                (info.top ? "top_" : "bottom_") + (selected ? "selected_" : "unselected_") +
                                std::to_string(info.column + 1);
@@ -407,14 +446,18 @@ void InventoryScreen::drawSlots(Batch &batch, const Context &context, const Hit 
   static constexpr std::array<const char *, 4> armorIcons{
       "sprites/container/slot/helmet", "sprites/container/slot/chestplate", "sprites/container/slot/leggings",
       "sprites/container/slot/boots"};
+  constexpr int kHighlightMargin = 4;
+  constexpr int kHighlightSize = kItemSize + 2 * kHighlightMargin;
   const auto highlightBack = [&](int x, int y) {
-    batch.sprite(sprites["sprites/container/slot_highlight_back"], x - 4, y - 4, 24, 24);
+    batch.sprite(sprites["sprites/container/slot_highlight_back"], x - kHighlightMargin, y - kHighlightMargin,
+                 kHighlightSize, kHighlightSize);
   };
   const auto highlightFront = [&](int x, int y) {
-    batch.sprite(sprites["sprites/container/slot_highlight_front"], x - 4, y - 4, 24, 24);
+    batch.sprite(sprites["sprites/container/slot_highlight_front"], x - kHighlightMargin, y - kHighlightMargin,
+                 kHighlightSize, kHighlightSize);
   };
   for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
-    const inv::Slot &slot = slots[static_cast<size_t>(i)];
+    const inv::Slot &slot = slots[static_cast<std::size_t>(i)];
     const int x = left + slot.x;
     const int y = top + slot.y;
     const bool hovered = hover.kind == Hit::Kind::Slot && hover.index == i;
@@ -423,20 +466,21 @@ void InventoryScreen::drawSlots(Batch &batch, const Context &context, const Hit 
     }
     ItemStack item = menu.slotItem(i);
     const auto dragged = std::ranges::find(menu.dragSlots(), i);
-    if (dragged != menu.dragSlots().end() && menu.dragSlots().size() > 1) {
-      item = preview[static_cast<size_t>(dragged - menu.dragSlots().begin())];
+    const bool spreadInto = dragged != menu.dragSlots().end() && menu.dragSlots().size() > 1;
+    if (spreadInto) {
+      item = preview[static_cast<std::size_t>(dragged - menu.dragSlots().begin())];
     }
     if (item.empty()) {
       if (slot.kind == inv::SlotKind::Armor) {
-        batch.sprite(sprites[armorIcons[static_cast<size_t>(inv::kArmorBase + 3 - slot.index)]], x, y);
+        batch.sprite(sprites[armorIcons[static_cast<std::size_t>(inv::kArmorBase + 3 - slot.index)]], x, y);
       } else if (slot.kind == inv::SlotKind::Offhand) {
         batch.sprite(sprites["sprites/container/slot/shield"], x, y);
       }
     } else {
       batch.item(context, item, x, y);
     }
-    if (dragged != menu.dragSlots().end() && menu.dragSlots().size() > 1) {
-      batch.fill(x, y, x + 16, y + 16, 0x80ffffffu); // vanilla's quick-craft slot overlay
+    if (spreadInto) {
+      batch.fill(x, y, x + kItemSize, y + kItemSize, 0x80ffffffu); // vanilla's quick-craft slot overlay
     }
     if (hovered) {
       highlightFront(x, y);
@@ -444,8 +488,8 @@ void InventoryScreen::drawSlots(Batch &batch, const Context &context, const Hit 
   }
   if (itemTab()) {
     for (int cell = 0; cell < kGridColumns * kGridRows; ++cell) {
-      const int x = left + kGridX + (cell % kGridColumns) * 18;
-      const int y = top + kGridY + (cell / kGridColumns) * 18;
+      const int x = left + gridCellX(cell);
+      const int y = top + gridCellY(cell);
       const bool hovered = hover.kind == Hit::Kind::Grid && hover.index == cell;
       if (hovered) {
         highlightBack(x, y);
@@ -493,15 +537,13 @@ void InventoryScreen::draw(Batch &batch, const Context &context) const {
     batch.region(sprites[background], left, top, 0, 0, imageWidth(), imageHeight());
     drawCreativeChrome(batch, context, true);
     if (currentTab != kInventoryTab && currentTab != kSearch) {
-      batch.text(font, kTabs[static_cast<size_t>(currentTab)].title, left + 8, top + 6, kLabelColor, false);
+      batch.text(font, kTabs[static_cast<std::size_t>(currentTab)].title, left + 8, top + 6, kLabelColor, false);
     }
     if (currentTab == kSearch) {
       const int width = batch.text(font, search, left + 82, top + 6, kWhite, true);
       batch.text(font, "_", left + 82 + width, top + 6, kWhite, true);
     }
     if (itemTab()) {
-      const int extraRows = std::max(gridRows() - kGridRows, 0);
-      (void)extraRows;
       const int scrollerY = top + kScrollY + static_cast<int>(static_cast<float>(kScrollHeight - 17) * scrollOffset);
       batch.sprite(sprites[canScroll() ? "sprites/container/creative_inventory/scroller"
                                        : "sprites/container/creative_inventory/scroller_disabled"],
@@ -532,14 +574,8 @@ void InventoryScreen::draw(Batch &batch, const Context &context) const {
     drawTooltip(batch, context, nameOf(gridItem(hover.index).block));
   } else if (hover.kind == Hit::Kind::Destroy) {
     drawTooltip(batch, context, "Destroy Item");
-  } else if (creative) {
-    for (int tab = 0; tab < kTabCount; ++tab) {
-      const auto position = tabPosition(tab);
-      if (position && inside(mouseX - left, mouseY - top, position->first, position->second, 26, 32)) {
-        drawTooltip(batch, context, kTabs[static_cast<size_t>(tab)].title);
-        break;
-      }
-    }
+  } else if (const std::optional<int> tab = creative ? tabUnderMouse() : std::nullopt) {
+    drawTooltip(batch, context, kTabs[static_cast<std::size_t>(*tab)].title);
   }
 }
 

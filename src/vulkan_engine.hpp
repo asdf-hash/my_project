@@ -2,19 +2,15 @@
 
 // Private to the engine target: VulkanEngine's state and methods, defined across the renderer*.cpp files.
 #include "renderer.hpp"
+#include "shaders/gpu_shared.hlsl"
 #include "block_registry.hpp"
-#include "camera.hpp"
 #include "chunk_slots.hpp"
 #include "clipmap_culler.hpp"
 #include "cpu_world.hpp"
 #include "gui.hpp"
-#include "inventory.hpp"
-#include "item_entity.hpp"
-#include "lod_overrides.hpp"
-#include "job_pool.hpp"
 #include "screens.hpp"
+#include "lod_overrides.hpp"
 #include "lod.hpp"
-#include "player.hpp"
 #include "terrain_cpu.hpp"
 #include "world.hpp"
 #include "world_save.hpp"
@@ -23,8 +19,8 @@
 
 #include <algorithm>
 #include <array>
-#include <assert.h>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -37,6 +33,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -49,7 +46,7 @@
 #include <vulkan/vulkan_raii.hpp>
 
 // GLFW_INCLUDE_VULKAN (for glfwCreateWindowSurface) is defined in pch.hpp, which includes these first. No GLM_FORCE_*
-// defines here: they would have no effect after the PCH (see the projection in updateUniformBuffer).
+// defines here: they would have no effect after the PCH (see the projection in writeSceneUniforms).
 #include <GLFW/glfw3.h>
 
 #include <glm/glm.hpp>
@@ -62,7 +59,7 @@ constexpr uint32_t WIDTH = 800;
 constexpr uint32_t HEIGHT = 600;
 constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 constexpr vk::SampleCountFlagBits RENDER_SAMPLE_COUNT = vk::SampleCountFlagBits::e2;
-constexpr float BASE_FOV_RADIANS = glm::radians(70.0f);
+constexpr float BASE_FOV_RADIANS = 70.0f * std::numbers::pi_v<float> / 180.0f; // not glm::radians: not constexpr under GLM SIMD
 constexpr vk::Format TAA_HISTORY_FORMAT = vk::Format::eR16G16B16A16Sfloat;
 static_assert(sizeof(world::ChunkLod) == sizeof(int32_t) * 4);
 
@@ -74,103 +71,38 @@ constexpr bool enableValidationLayers = false;
 constexpr bool enableValidationLayers = true;
 #endif
 
-struct alignas(16) UniformBufferObject {
-  glm::mat4 mvp;
-  glm::mat4 previousMvp;
-  glm::vec2 renderSize;
-  uint32_t contourMode; // 1: elevation view (H), see scene_ubo.hlsl
-  float farTintStart;   // see scene_ubo.hlsl
-  float lodAoLighteningPerLevel;
-  float nearPlane; // projection planes, for view depth from the depth buffer (water fog)
-  float farPlane;
-  alignas(16) glm::vec4 cameraPosition;
-  glm::vec4 viewRayScale; // xy: 1 / proj[0][0], 1 / proj[1][1]; view ray per NDC unit, for fog distance. z: underwater
-                          // w: border fog end (camera distance where the air fog is opaque)
-  glm::vec4 hzbParams;    // xy: Hi-Z mip 0 size, z: mip count, w: 1 when it holds last frame's depth
-  glm::mat4 cullMvp;      // task-shader frustum test: mvp, or the frozen one while LOD freeze (G) is on
-  glm::vec4 cullCameraPosition; // run / quad facing tests: camera, or the frozen eye
-  glm::mat4 cullPreviousMvp;    // Hi-Z test: the matrices the Hi-Z was built with (frozen with it under G)
-  glm::vec4 layerHeights;       // xyz: the world type's layer tops (smooth mode)
-  glm::vec4 layerDither;        // xyz: their per-column dither
-};
-static_assert(offsetof(UniformBufferObject, previousMvp) == 64);
-static_assert(offsetof(UniformBufferObject, renderSize) == 128);
-static_assert(offsetof(UniformBufferObject, contourMode) == 136);
-static_assert(offsetof(UniformBufferObject, lodAoLighteningPerLevel) == 144);
-static_assert(offsetof(UniformBufferObject, nearPlane) == 148);
-static_assert(offsetof(UniformBufferObject, farPlane) == 152);
-static_assert(offsetof(UniformBufferObject, cameraPosition) == 160);
-static_assert(offsetof(UniformBufferObject, viewRayScale) == 176);
-static_assert(offsetof(UniformBufferObject, hzbParams) == 192);
-static_assert(offsetof(UniformBufferObject, cullMvp) == 208);
-static_assert(offsetof(UniformBufferObject, cullCameraPosition) == 272);
-static_assert(offsetof(UniformBufferObject, cullPreviousMvp) == 288);
-static_assert(offsetof(UniformBufferObject, layerHeights) == 352);
-static_assert(offsetof(UniformBufferObject, layerDither) == 368);
-static_assert(sizeof(UniformBufferObject) == 384);
+// Layouts of the structs shared with the shaders (shaders/gpu_shared.hlsl), as the shaders see them.
+static_assert(offsetof(gpu::SceneUniforms, previousMvp) == 64);
+static_assert(offsetof(gpu::SceneUniforms, renderSize) == 128);
+static_assert(offsetof(gpu::SceneUniforms, contourMode) == 136);
+static_assert(offsetof(gpu::SceneUniforms, lodAoLighteningPerLevel) == 144);
+static_assert(offsetof(gpu::SceneUniforms, nearPlane) == 148);
+static_assert(offsetof(gpu::SceneUniforms, farPlane) == 152);
+static_assert(offsetof(gpu::SceneUniforms, cameraPosition) == 160);
+static_assert(offsetof(gpu::SceneUniforms, viewRayScale) == 176);
+static_assert(offsetof(gpu::SceneUniforms, hzbParams) == 192);
+static_assert(offsetof(gpu::SceneUniforms, cullMvp) == 208);
+static_assert(offsetof(gpu::SceneUniforms, cullCameraPosition) == 272);
+static_assert(offsetof(gpu::SceneUniforms, cullPreviousMvp) == 288);
+static_assert(offsetof(gpu::SceneUniforms, layerHeights) == 352);
+static_assert(offsetof(gpu::SceneUniforms, layerDither) == 368);
+static_assert(offsetof(gpu::SceneUniforms, renderOrigin) == 384);
+static_assert(sizeof(gpu::SceneUniforms) == 400);
+static_assert(world::kTerrainLayerBlocks.size() == 4); // one uint4 lane per layer
+static_assert(offsetof(gpu::ChunkComputeParams, layerBlocks) == 16);
+static_assert(offsetof(gpu::ChunkComputeParams, layerFillerBlocks) == 32);
+static_assert(offsetof(gpu::ChunkComputeParams, layerDeepBlocks) == 48);
+static_assert(offsetof(gpu::ChunkComputeParams, zBase) == 64);
+static_assert(offsetof(gpu::ChunkComputeParams, leavesBlock) == 72);
+static_assert(offsetof(gpu::ChunkComputeParams, overrideMask) == 76);
+static_assert(offsetof(gpu::ChunkComputeParams, worldSalt) == 80);
+static_assert(sizeof(gpu::BlockFace) == 64);
+static_assert(sizeof(gpu::GeometryPushConstants) == 80);
+static_assert(sizeof(gpu::TaaParams) == 16);
+static_assert(sizeof(gpu::OverlayParams) == 128); // Vulkan's guaranteed maxPushConstantsSize
+static_assert(sizeof(gpu::OutlineParams) == 32);
+static_assert(sizeof(gpu::QuadCluster) == 48);
 
-struct ChunkComputeParams {
-  uint32_t horizontalChunkCount; // new columns this remesh (ColumnList entries)
-  uint32_t retireCount;          // retired column slots (RetireList entries)
-  uint32_t workPoolCapacity;     // work slots on the GPU (initWorkPool)
-  uint32_t oceanBlock;           // block ID of the GPU clipmap's ocean surface quads
-  // Block ID per terrain height layer (world::kTerrainLayerBlocks) and below the top block (kTerrainLayerFillerBlocks).
-  std::array<uint32_t, world::kTerrainLayerBlocks.size()> layerBlocks;
-  std::array<uint32_t, world::kTerrainLayerBlocks.size()> layerFillerBlocks;
-  std::array<uint32_t, world::kTerrainLayerBlocks.size()> layerDeepBlocks; // kTerrainLayerDeepBlocks
-  // First item of a batched dispatch (see dispatchBatchedZ): item = groupID.z + zBase.
-  uint32_t zBase;
-  uint32_t logBlock;    // world::kTreeLogBlock (tree placement: shaders/vegetation_shared.hlsl)
-  uint32_t leavesBlock; // world::kTreeLeavesBlock
-  uint32_t overrideMask; // edited-voxel index capacity - 1; 0: none (lod_overrides.hpp)
-  uint32_t worldSalt;    // vegetation::gWorldSalt (hashCell in shaders/vegetation_shared.hlsl)
-};
-static_assert(offsetof(ChunkComputeParams, layerBlocks) == 16);
-static_assert(offsetof(ChunkComputeParams, layerFillerBlocks) == 32);
-static_assert(offsetof(ChunkComputeParams, layerDeepBlocks) == 48);
-static_assert(offsetof(ChunkComputeParams, zBase) == 64);
-static_assert(offsetof(ChunkComputeParams, leavesBlock) == 72);
-static_assert(offsetof(ChunkComputeParams, overrideMask) == 76);
-static_assert(offsetof(ChunkComputeParams, worldSalt) == 80);
-
-// One entry per (block, face), indexed blockId * 6 + normalIndex. Matches BlockFace in slang.slang.
-struct GpuBlockFace {
-  uint32_t texture;
-  uint32_t lodTexture;
-  uint32_t flags; // BLOCK_FACE_* bits
-  // Frame strips: frames of texture (bits 0-7) and lodTexture (8-15), ms per frame (16-31). Frame k of a texture is
-  // at its slot + k.
-  uint32_t animation;
-  std::array<float, 4> lodTint;
-  std::array<float, 4> tint;    // every LOD (blocks.txt `tint`)
-  std::array<float, 4> farTint; // faded in with distance (blocks.txt `far_tint`)
-};
-static_assert(sizeof(GpuBlockFace) == 64);
-constexpr uint32_t BLOCK_FACE_RANDOM_ROTATION = 1u << 0;
-constexpr uint32_t BLOCK_FACE_HAS_LOD_TEXTURE = 1u << 1;
-constexpr uint32_t BLOCK_FACE_FLUID = 1u << 2; // a liquid (drawn in the translucent pass)
-
-// Push constant of the scene pipelines (geometry_shared.hlsl drawParams): which cluster set the task shader walks,
-// and the debug view's tint (DEBUG_TINT_*).
-struct GeometryPushConstants {
-  uint32_t clusterCount;
-  uint32_t debugTint;
-  uint32_t pass;        // GEOMETRY_PASS_*
-  uint32_t clusterBase; // mesh path: first cluster of this draw (CPU frustum culling draws runs of visible chunk slots)
-  std::array<int32_t, 3> smoothOrigin; // smooth path: world block origin of the drawn chunk
-  uint32_t padding;
-  // Smooth LOD terrain (smoothLodFragMain): block ID per height layer, as ChunkComputeParams.
-  std::array<uint32_t, 4> layerBlocks;
-  std::array<uint32_t, 4> layerFillerBlocks;
-  std::array<uint32_t, 4> layerDeepBlocks;
-};
-static_assert(sizeof(GeometryPushConstants) == 80);
-constexpr uint32_t GEOMETRY_PASS_OPAQUE = 0u;
-constexpr uint32_t GEOMETRY_PASS_TRANSLUCENT = 1u; // blended water: no back-face culling
-constexpr uint32_t GEOMETRY_PASS_CUTOUT = 2u;      // non-opaque blocks: alpha-tested (fragCutout)
-constexpr uint32_t DEBUG_TINT_OFF = 0u;
-constexpr uint32_t DEBUG_TINT_LOD = 1u;
-constexpr uint32_t DEBUG_TINT_CPU = 2u;
 constexpr vk::ShaderStageFlags GEOMETRY_PUSH_STAGES =
     vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT | vk::ShaderStageFlagBits::eVertex |
     vk::ShaderStageFlagBits::eFragment;
@@ -178,16 +110,11 @@ constexpr vk::ShaderStageFlags GEOMETRY_PUSH_STAGES =
 // What the scene pass draws; X cycles through them.
 enum class TerrainView { Both, LodOnly, RealOnly, Debug };
 
-struct TaaParams {
-  glm::vec2 inverseRenderSize;
-  uint32_t historyValid;
-  float depthRejectionThreshold;
-};
-static_assert(sizeof(TaaParams) == 16);
-
 constexpr uint32_t TEXTURE_MIP_LEVELS = 5;
 constexpr vk::Format TEXTURE_FORMAT = vk::Format::eR8G8B8A8Srgb;
 constexpr vk::Format MOTION_FORMAT = vk::Format::eR16G16B16A16Sfloat;
+
+class Game;
 
 class VulkanEngine {
 public:
@@ -227,7 +154,8 @@ private:
   vk::raii::DescriptorSetLayout descriptorSetLayout = nullptr;
   vk::raii::PipelineLayout pipelineLayout = nullptr;
   vk::raii::Pipeline graphicsPipeline = nullptr;
-  // Non-opaque blocks (leaves, glass): alpha-tested fragCutout, drawn after the opaque pipelines (GEOMETRY_PASS_CUTOUT).
+  // Non-opaque blocks (leaves, glass): alpha-tested fragCutout, drawn after the opaque pipelines
+  // (gpu::GEOMETRY_PASS_CUTOUT).
   vk::raii::Pipeline cutoutPipeline = nullptr;
   // Smooth terrain (V): the CPU-meshed chunks' opaque faces as Surface Nets quads (ChunkMesh::smoothVertices) from a
   // vertex buffer, instead of their greedy cube quads. The GPU clipmap, cutout and water passes stay on the mesh path.
@@ -272,7 +200,8 @@ private:
   vk::raii::PipelineLayout outlinePipelineLayout = nullptr;
   vk::raii::Pipeline outlinePipeline = nullptr;
   vk::raii::Pipeline itemEntityPipeline = nullptr; // outlinePipelineLayout; item_entity.slang
-  vk::raii::Pipeline crackPipeline = nullptr; // outlinePipelineLayout; block-breaking cracks, Minecraft's 2*src*dst blend
+  // outlinePipelineLayout; block-breaking cracks, Minecraft's 2*src*dst blend.
+  vk::raii::Pipeline crackPipeline = nullptr;
   // Hi-Z occlusion (mesh path): farthest-depth pyramid of last frame's depth, read by taskMain (hzb.slang).
   vk::raii::DescriptorSetLayout hzbSetLayout = nullptr;
   vk::raii::PipelineLayout hzbPipelineLayout = nullptr;
@@ -292,18 +221,10 @@ private:
   // pyramid build (hzb.slang). Reading the MSAA depth directly cost ~53 us. Ground-level views saved 20-110 us
   // net; the top-down spawn view, with nothing occluded, lost ~40 us.
   bool hzbOcclusionEnabled = true;
-  static constexpr uint32_t MAX_HZB_MIPS = 16u;        // MAX_HZB_MIPS in hzb.slang
-  static constexpr uint32_t HZB_LOW_MIPS = 5u;         // mips written by hzbBuildLow (LOW_MIPS)
   static constexpr uint32_t HZB_MAX_MIP0_SIDE = 2048u; // hzbBuildHigh holds mip 5 (<= 64x64) in shared memory
   // Depth closer than this (view depth, blocks) is left out of the Hi-Z: near geometry disoccludes within a frame or
   // two of camera motion, and last frame's depth of it would cull what is newly visible behind it.
   static constexpr float HZB_IGNORE_NEAR_DISTANCE = 20.0f;
-  struct HzbPushParams {
-    std::array<uint32_t, 2> mip0Size;
-    std::array<uint32_t, 2> depthSize;
-    uint32_t mipCount;
-    float ignoreNearerDepth; // reverse-Z depth at HZB_IGNORE_NEAR_DISTANCE: samples above it count as far
-  };
   static constexpr float NEAR_PLANE = 0.1f;
   static constexpr float FAR_PLANE = 1000000.0f;
   /**
@@ -350,15 +271,6 @@ private:
   // Per registry texture index: first bindless slot and frame count (createTextureImages).
   std::vector<uint32_t> textureSlots;
   std::vector<uint32_t> textureFrames;
-  // One dropped-item cube; must match ItemInstance in item_entity.slang.
-  struct ItemInstance {
-    glm::vec4 center;           // xyz: world center, w: edge length
-    glm::vec4 previousCenter;   // xyz: last frame's center
-    glm::vec4 rotation;         // quaternion (x, y, z, w)
-    glm::vec4 previousRotation; // last frame's
-    glm::uvec4 faces;           // top, side, bottom texture slots, tint RGBA8
-    glm::vec4 extra;            // x: skylight
-  };
   static constexpr uint32_t ITEM_MAX_INSTANCES = 16384;
   // ENGINE_SCREENSHOT: output path, capture time (glfwGetTime seconds), and the readback buffer.
   std::string screenshotPath;
@@ -386,17 +298,18 @@ private:
   // Per frame in flight: item entity cube instances (recordItemEntities).
   std::vector<vk::raii::Buffer> itemInstanceBuffers;
   std::vector<vk::raii::DeviceMemory> itemInstanceMemories;
-  std::vector<ItemInstance *> itemInstanceMapped;
-  float lastFrameDeltaSeconds = 0.0f;
+  std::vector<gpu::ItemInstance *> itemInstanceMapped;
+  float lastFrameDeltaSeconds = 0.0f; // advanceFrameClock
+  std::chrono::steady_clock::time_point lastFrameTime = std::chrono::steady_clock::now();
   // Bindless slot of textures/overlay/destroy_stage_0.png; stages 1-9 follow (after the GUI sprites).
   static constexpr uint32_t DESTROY_STAGES = 10;
   uint32_t destroyStageSlot = 0;
   std::vector<vk::raii::DeviceMemory> textureImageMemories;
   std::vector<vk::raii::ImageView> textureImageViews;
   blocks::Registry blockRegistry;
-  std::array<uint32_t, world::kTerrainLayerBlocks.size()> terrainLayerBlocks{};
-  std::array<uint32_t, world::kTerrainLayerBlocks.size()> terrainLayerFillerBlocks{};
-  std::array<uint32_t, world::kTerrainLayerBlocks.size()> terrainLayerDeepBlocks{};
+  gpu::uint4 terrainLayerBlocks{}; // block id per height layer (world::kTerrainLayerBlocks)
+  gpu::uint4 terrainLayerFillerBlocks{};
+  gpu::uint4 terrainLayerDeepBlocks{};
   uint32_t treeLogBlock = 0;
   uint32_t treeLeavesBlock = 0;
   vk::raii::Buffer blockFaceBuffer = nullptr;
@@ -410,42 +323,28 @@ private:
   std::vector<vk::raii::DeviceMemory> uniformBuffersMemory;
   std::vector<void *> uniformBuffersMapped;
 
-  static constexpr uint32_t MAX_QUAD_COUNT = 1u << 24u;
   // Quads covered by quadIndexBuffer's pattern (one smooth-terrain draw). 4 vertices per quad must fit a uint16 index.
   static constexpr uint32_t VERTEX_QUADS_PER_INSTANCE = 16384u;
   static_assert(VERTEX_QUADS_PER_INSTANCE * 4u - 1u <= UINT16_MAX);
-  // Debug text overlay; must match overlay.slang.
-  static constexpr uint32_t OVERLAY_LINES = 4u;
-  static constexpr uint32_t OVERLAY_COLUMNS = 28u;
-  struct OverlayParams {
-    glm::vec2 screenSize;
-    float scale;
-    uint32_t columns;
-    std::array<uint32_t, OVERLAY_LINES * OVERLAY_COLUMNS / 4u> text; // glyph indices, one byte each
-  };
-  static_assert(sizeof(OverlayParams) == 128); // Vulkan's guaranteed maxPushConstantsSize
-  // Targeted block outline; must match outline.slang.
-  struct OutlineParams {
-    glm::vec4 boxMin; // world space; w = line width in pixels (cracks: bindless texture slot)
-    glm::vec4 boxMax;
-  };
-  static_assert(sizeof(OutlineParams) == 32);
-  // QuadCluster in chunk_compute.slang / slang.slang: one per meshColumns group, 16 groups per chunk.
-  static constexpr vk::DeviceSize QUAD_CLUSTER_SIZE = 48u;
-  static constexpr uint32_t QUAD_CLUSTERS_PER_CHUNK = 16u;
+  static constexpr vk::DeviceSize QUAD_CLUSTER_SIZE = sizeof(gpu::QuadCluster);
   static constexpr uint32_t MAX_HORIZONTAL_CHUNK_COUNT = kClipmapMaxChunkCount; // clipmap_culler.hpp
+  static constexpr vk::DeviceSize QUAD_BUFFER_BYTES = sizeof(uint64_t) * gpu::MAX_QUAD_COUNT; // also ChunkOffsets
+  static constexpr vk::DeviceSize CHUNK_COORDINATE_BUFFER_BYTES = sizeof(world::ChunkLod) * MAX_HORIZONTAL_CHUNK_COUNT;
+  // Column heights (compute binding 0): one block of border on each side of the chunk.
+  static constexpr vk::DeviceSize CHUNK_HEIGHT_BUFFER_BYTES =
+      sizeof(int32_t) * MAX_HORIZONTAL_CHUNK_COUNT * gpu::HEIGHT_GRID_STRIDE * gpu::HEIGHT_GRID_STRIDE;
   // Work slots (one per meshed vertical chunk, 16 QuadClusters each), handed out on the GPU by allocateWork. The pool
   // doubles (growWorkPool) whenever allocateWork runs dry, up to the most the clipmap could ever need.
   static constexpr uint32_t WORK_POOL_INITIAL_CAPACITY = 1u << 15u;
   static constexpr uint32_t WORK_POOL_MAX_CAPACITY =
       MAX_HORIZONTAL_CHUNK_COUNT * static_cast<uint32_t>(world::kMaxColumnChunks);
   uint32_t workPoolCapacity = WORK_POOL_INITIAL_CAPACITY;
-  // WorkPool (compute binding 12) layout in ints; must match WORK_POOL_* in chunk_compute.slang.
-  static constexpr uint32_t WORK_POOL_INTS = 16u;
-  static constexpr vk::DeviceSize WORK_POOL_MESH_ARGS_OFFSET = 4u * sizeof(int32_t);
-  static constexpr vk::DeviceSize WORK_POOL_COMPACT_ARGS_OFFSET = 8u * sizeof(int32_t);
-  static constexpr vk::DeviceSize WORK_POOL_TASK_ARGS_OFFSET = 12u * sizeof(int32_t);
-  static constexpr uint32_t HEIGHT_GROUPS_PER_COLUMN = 19u; // generateHeights groups, each with a height range
+  // WorkPool (compute binding 12): gpu::WORK_POOL_* entries.
+  static constexpr uint32_t WORK_POOL_INTS = gpu::WORK_POOL_UINTS;
+  static constexpr vk::DeviceSize WORK_POOL_MESH_ARGS_OFFSET = gpu::WORK_POOL_MESH_ARGS * sizeof(int32_t);
+  static constexpr vk::DeviceSize WORK_POOL_COMPACT_ARGS_OFFSET = gpu::WORK_POOL_COMPACT_ARGS * sizeof(int32_t);
+  static constexpr vk::DeviceSize WORK_POOL_TASK_ARGS_OFFSET = gpu::WORK_POOL_TASK_ARGS * sizeof(int32_t);
+  static constexpr uint32_t HEIGHT_GROUPS_PER_COLUMN = gpu::HEIGHT_GROUPS; // generateHeights groups
   std::vector<world::ChunkLod> visibleChunkSet;
   std::vector<uint32_t> visibleChunkNeighborLods; // parallel to visibleChunkSet
   ClipmapCuller clipmapCuller;
@@ -463,7 +362,7 @@ private:
   // Incremental remeshing: persistent GPU slots for the visible columns and their vertical chunks. A clipmap change
   // only meshes what is new and retires what left; dead quads pile up in QuadBuffer until compactQuads packs them out.
   ChunkSlotTable chunkSlots;
-  ChunkRemeshPlan remeshPlan; // built in updateUniformBuffer, recorded by recordChunkCompute in the same frame
+  ChunkRemeshPlan remeshPlan; // built in updateTerrainStreaming, recorded by recordChunkCompute in the same frame
   bool forceFullRebuild = true;
   // Pack QuadBuffer (compactQuads) at the start of the next recordChunkCompute. Bumping quadCountEpoch invalidates
   // readbacks recorded before the compaction, so a stale count can't trigger a second one.
@@ -474,10 +373,14 @@ private:
   // Compact once dead quads outnumber the live ones, or
   // once the buffer is 3/4 used and compacting would free space. A full rebuild is only for an overflowed QuadBuffer.
   static constexpr uint32_t REBUILD_MIN_DEAD_QUADS = 1u << 18u;
-  static constexpr uint32_t COPY_COMPACTED_GROUPS = 1024u; // must match copyCompactedQuads in chunk_compute.slang
-  // Copied back after each remesh, per frame in flight: QuadCount ({appended, live}), then WorkPool[0..3] (free-stack
-  // top, high water, new work, overflow).
-  static constexpr uint32_t READBACK_UINTS = 6u;
+  static constexpr uint32_t COPY_COMPACTED_GROUPS = gpu::COPY_COMPACTED_GROUPS;
+  // Copied back after each remesh, per frame in flight: QuadCount ({appended, live}), then the WorkPool header
+  // (gpu::WORK_POOL_FREE_TOP .. WORK_POOL_OVERFLOW).
+  static constexpr uint32_t READBACK_APPENDED_QUADS = 0u;
+  static constexpr uint32_t READBACK_LIVE_QUADS = 1u;
+  static constexpr uint32_t READBACK_WORK_POOL = 2u;
+  static constexpr uint32_t READBACK_WORK_POOL_UINTS = gpu::WORK_POOL_OVERFLOW + 1u;
+  static constexpr uint32_t READBACK_UINTS = READBACK_WORK_POOL + READBACK_WORK_POOL_UINTS;
   std::vector<vk::raii::Buffer> quadCountReadbackBuffers;
   std::vector<vk::raii::DeviceMemory> quadCountReadbackMemories;
   std::vector<const uint32_t *> quadCountReadbackMapped;
@@ -505,7 +408,8 @@ private:
   // Smooth terrain vertices (cpuworld::SmoothVertex, 4 per opaque face): 96 MiB.
   static constexpr uint32_t CPU_MAX_SMOOTH_VERTICES = 1u << 23u;
   std::unique_ptr<cpuworld::CpuWorld> cpuWorld;
-  Player player;
+  // The game in the open world (player, inventory, items, saving); null on the world screen.
+  std::unique_ptr<Game> game;
   vk::raii::Buffer cpuQuadBuffer = nullptr;
   vk::raii::DeviceMemory cpuQuadBufferMemory = nullptr;
   vk::raii::Buffer cpuSmoothVertexBuffer = nullptr; // vertex buffer of the smooth pipelines
@@ -586,7 +490,7 @@ private:
   vk::raii::Buffer smoothHeightBuffer = nullptr;
   vk::raii::DeviceMemory smoothHeightBufferMemory = nullptr;
   // Smooth LOD grid: LOD_GRID_SIDE^2 vertices (33 x 33 tile corners plus a skirt ring), uint16 triangle list.
-  static constexpr uint32_t LOD_GRID_SIDE = CHUNK_SIZE + 3u;
+  static constexpr uint32_t LOD_GRID_SIDE = gpu::LOD_GRID_SIDE;
   static constexpr uint32_t LOD_GRID_INDEX_COUNT = (LOD_GRID_SIDE - 1u) * (LOD_GRID_SIDE - 1u) * 6u;
   vk::raii::Buffer lodGridIndexBuffer = nullptr;
   vk::raii::DeviceMemory lodGridIndexBufferMemory = nullptr;
@@ -671,7 +575,10 @@ private:
   bool taaHistoryValid = false;
   bool taaHistoryInitialized = false;
   bool previousMvpValid = false;
-  glm::mat4 previousMvp{1.0f};
+  glm::mat4 previousMvp{1.0f};        // relative to previousRenderOrigin
+  glm::mat4 previousWorldMvp{1.0f};   // the same view in world space, for the Hi-Z test (cullPreviousMvp)
+  glm::ivec3 previousRenderOrigin{0};
+  glm::ivec3 renderOrigin{0};         // this frame's FrameView::renderOrigin, for the item and outline passes
 #pragma endregion
 
 #pragma region Input State
@@ -707,16 +614,18 @@ private:
   std::array<bool, MAX_FRAMES_IN_FLIGHT> timestampsPending{};
   std::array<double, GPU_TIMESTAMP_COUNT> gpuTimeSumsMs{}; // [0]: whole frame
   // CPU side of the same report: where each frame's wall time goes, and the slowest frame of the window.
-  enum CpuTiming : uint32_t { CPU_POLL, CPU_FENCE, CPU_ACQUIRE, CPU_UPDATE, CPU_RECORD, CPU_SUBMIT, CPU_PRESENT,
-                              CPU_TIMING_COUNT };
+  enum CpuTiming : uint32_t { CPU_POLL, CPU_GAME, CPU_FENCE, CPU_ACQUIRE, CPU_UPDATE, CPU_RECORD, CPU_SUBMIT,
+                              CPU_PRESENT, CPU_TIMING_COUNT };
   static constexpr std::array<const char *, CPU_TIMING_COUNT> CPU_TIMING_NAMES{
-      "poll", "fence", "acquire", "update", "record", "submit", "present"};
+      "poll", "game", "fence", "acquire", "update", "record", "submit", "present"};
   std::array<double, CPU_TIMING_COUNT> cpuTimeSumsMs{};
   double cpuFrameSumMs = 0.0;
   double cpuFrameMaxMs = 0.0;
   uint32_t cpuFrameSamples = 0;
   std::chrono::steady_clock::time_point cpuStageStart{};
   std::chrono::steady_clock::time_point cpuFrameStart{};
+  uint32_t gpuTimeSamples = 0;
+  std::chrono::steady_clock::time_point gpuTimeWindowStart{};
 
   /** Close CPU timing stage `stage` (it ran since the previous call) while GPU timing is on. */
   void markCpuStage(CpuTiming stage) {
@@ -727,74 +636,12 @@ private:
     cpuTimeSumsMs[stage] += std::chrono::duration<double, std::milli>(now - cpuStageStart).count();
     cpuStageStart = now;
   }
-  uint32_t gpuTimeSamples = 0;
-  std::chrono::steady_clock::time_point gpuTimeWindowStart{};
-  Camera camera;
-  // Block breaking (left mouse) and placing (right mouse) by Minecraft's rules, in 20 Hz interaction ticks:
-  // creative breaks on click, then every BLOCK_DESTROY_DELAY_TICKS while held; survival holds the button on one block
-  // until its destroy progress reaches 1 (see destroyProgressPerTick), then waits the same delay. Placing repeats every
-  // BLOCK_USE_DELAY_TICKS. Adventure and spectator do neither.
-  static constexpr float BLOCK_REACH = 5.0f;
-  static constexpr double INTERACTION_TICK_SECONDS = 1.0 / 20.0;
-  static constexpr int BLOCK_DESTROY_DELAY_TICKS = 5;
-  static constexpr int BLOCK_USE_DELAY_TICKS = 4;
-  bool breakClickPending = false;
-  bool placeClickPending = false;
-  double interactionTickAccumulator = 0.0;
-  int destroyDelayTicks = 0;
-  int useDelayTicks = 0;
-  std::optional<cpuworld::BlockXYZ> destroyTarget; // survival: block being broken
-  float destroyProgress = 0.0f;                    // 0..1 on destroyTarget
-  // The player's inventory; inventory.selected is the hotbar slot (keys 1-9 or the scroll wheel).
-  inv::Inventory inventory;
-  bool pickClickPending = false; // middle mouse: pick block
-  // Open inventory screen (E), if any; the cursor is free while it is open.
-  std::optional<gui::InventoryScreen> screen;
-  std::vector<gui::CreativeItem> creativeCatalog; // registry blocks listed by the creative tabs
-  gui::SavedHotbars savedHotbars{};
-  bool cursorPinned = false; // ENGINE_CURSOR: ignore real mouse motion in screens
-  struct PendingFill {
-    cpuworld::BlockXYZ min{};
-    cpuworld::BlockXYZ max{};
-    uint16_t id = cpuworld::kAir;
-  };
-  std::vector<PendingFill> pendingFills; // ENGINE_FILL_BOX
-  // Dropped items: 20 Hz physics on a small worker pool (the terrain workers stay busy generating).
-  ItemEntityWorld items;
-  std::unique_ptr<JobPool> itemPool = std::make_unique<JobPool>(2);
-  double itemTickAccumulator = 0.0;
+
+  std::vector<gui::CreativeItem> creativeCatalog; // registry blocks listed by the creative tabs (handed to Game)
   // Named world save (ENGINE_WORLD, default "world"): edited columns, items, player and inventory.
   std::shared_ptr<save::WorldStore> worldStore;
-  static constexpr double AUTOSAVE_SECONDS = 60.0;
-  double autosaveTimer = 0.0;
-  std::vector<std::array<int32_t, 2>> savedItemColumns; // loaded columns whose items the last autosave stored
-  // Picked-up / merged items flying to the player or their new stack (vanilla ItemPickupParticle: 3 ticks).
-  struct ItemFlightAnimation {
-    ItemEntityWorld::Flight flight;
-    double seconds = 0.0; // time since it started
-  };
-  static constexpr double ITEM_FLIGHT_SECONDS = 3.0 / 20.0;
-  std::vector<ItemFlightAnimation> itemFlights;
-  uint32_t itemSeed = 0;
-  uint32_t handledDeaths = 0;
-  // CpuWorld cells for item physics. Read-only on the item pool while the main thread waits in tick(), so no edit
-  // can run concurrently (CpuWorld's const queries are safe for concurrent readers then).
-  struct CpuWorldCells final : collision::CellQuery {
-    const cpuworld::CpuWorld *world = nullptr;
-    bool collidable(int32_t x, int32_t y, int32_t z) const override { return world->isCollidable(x, y, z); }
-    bool water(int32_t x, int32_t y, int32_t z) const override { return world->isInfiniteSource(x, y, z); }
-    bool loaded(int32_t x, int32_t z) const override {
-      const auto floorDiv = [](int32_t a) { return a >= 0 ? a / CHUNK_SIZE : -((-a + CHUNK_SIZE - 1) / CHUNK_SIZE); };
-      return world->columnLoaded(floorDiv(x), floorDiv(z));
-    }
-  };
-  // F3+F4 game mode switcher: opens on F4 while F3 is held, F4 again cycles, releasing F3 applies the selection.
-  bool f3Held = false;
-  bool gameModeSwitcherOpen = false;
-  Player::GameMode gameModeSelection = Player::GameMode::Creative;
   uint16_t oceanBlockId = cpuworld::kAir;
-  bool cameraUnderwater = false;                   // set by updateUniformBuffer
-  std::optional<cpuworld::BlockXYZ> outlineTarget; // block under the crosshair, outlined by recordOutline
+  bool cameraUnderwater = false; // set by writeSceneUniforms
 #pragma endregion
 
 #pragma region Device Extensions
@@ -818,31 +665,14 @@ private:
   /** Display name of a terrain view mode, for the log. */
   static const char *terrainViewName(TerrainView view);
 
-  /** GLFW mouse callback: queues a block break (left) or place (right) for the next frame. */
+  /** GLFW mouse callback: forwarded to the game (Game::mouseButton). */
   static void mouseButtonCallback(GLFWwindow *window, int button, int action, int mods);
-
-  /** Display name of a game mode, as the F3+F4 switcher titles it. */
-  static const char *gameModeName(Player::GameMode mode);
 
   /**
    * GLFW scroll callback: cycles the hotbar like Minecraft (down = next slot, wrapping); in spectator it changes the
    * fly speed instead.
    */
   static void scrollCallback(GLFWwindow *window, double /*xOffset*/, double yOffset);
-
-  /**
-   * F3 combos: F3+F4 opens the game mode switcher (or moves to the next mode while open), and releasing F3 applies
-   * the switcher's selection.
-   *
-   * @return true if the key was consumed by a combo.
-   */
-  bool handleDebugCombo(int key, int action);
-
-  /** Open the inventory screen for the current game mode and free the cursor. */
-  void openInventory();
-
-  /** Close the inventory screen (the carried stack returns to the inventory) and capture the cursor. */
-  void closeInventory();
 
   /** Window cursor coordinates to GUI pixels. */
   glm::dvec2 cursorToGui(double x, double y) const;
@@ -853,17 +683,7 @@ private:
   /** GLFW text callback: creative search. */
   static void charCallback(GLFWwindow *window, unsigned codepoint);
 
-  /** Keys while a screen is open: E / Esc close it, 1-9 / F / Q act on the hovered slot. */
-  void handleScreenKey(int key, int action, int mods);
-
-  /**
-   * Creative saved hotbars (vanilla): C+1..9 saves the hotbar into that row, X+1..9 loads it.
-   *
-   * @return true if the key was consumed.
-   */
-  bool handleSavedHotbarKey(int key, int action);
-
-  /** GLFW key callback: F3 combos, the camera and player, then hotbar slots (1-9) and debug toggles. */
+  /** GLFW key callback: the game first (Game::key), then the debug toggles. */
   static void keyCallback(GLFWwindow *window, int key, int /*scancode*/, int action, int mods);
 #pragma endregion
 
@@ -887,6 +707,12 @@ private:
 #pragma region Main Loop
   /** Poll events and draw frames until the window closes, capping at 144 FPS while the limit (L) is on. */
   void mainLoop();
+
+  /** While GPU timing is on: close the previous frame's CPU time and start this frame's first stage. */
+  void beginCpuFrameTiming();
+
+  /** Count a drawn frame and refresh displayedFps every half second. */
+  void countFrameForFps();
 #pragma endregion
 
 #pragma region Cleanup
@@ -919,6 +745,9 @@ private:
 #pragma endregion
 
 #pragma region Device Selection
+  /** First queue family of `candidateDevice` with graphics, compute and present to the surface, if any. */
+  std::optional<uint32_t> findRenderQueueFamily(vk::raii::PhysicalDevice const &candidateDevice) const;
+
   /**
    * Whether a GPU has everything the renderer needs.
    *
@@ -967,24 +796,16 @@ private:
 
   /**
    * Create the screen-space overlay pipelines (text, HUD, health: alpha blend; crosshair: inverting blend,
-   * 1 - destination), all on OverlayParams push constants, and the block outline pipeline.
+   * 1 - destination; GUI quads), all on gpu::OverlayParams push constants.
    */
   void createOverlayPipeline();
 
   /**
    * Create the block outline pipeline: a scene-pass pipeline (MSAA, color + motion, depth test without writes) on the
-   * scene uniform buffer, so the outline is jittered and reprojected like the terrain.
+   * scene uniform buffer, so the outline is jittered and reprojected like the terrain. Also the block-breaking crack
+   * and item entity pipelines, which share its layout.
    */
   void createOutlinePipeline();
-
-  /**
-   * Draw the dropped items (item_entity.slang) at the end of the opaque pass: build this frame's cube instances,
-   * interpolated between ticks, bobbing and spinning like vanilla's ItemEntityRenderer.
-   */
-  void recordItemEntities(vk::raii::CommandBuffer &commandBuffer);
-
-  /** Draw the targeted block's outline; last draw of the scene pass (reuses its viewport and scissor). */
-  void recordOutline(vk::raii::CommandBuffer &commandBuffer);
 
   /**
    * Create a single-sample, depthless, fullscreen-style overlay pipeline on overlayPipelineLayout.
@@ -1001,30 +822,6 @@ private:
                                                 vk::BlendFactor dstColorFactor,
                                                 const vk::PipelineVertexInputStateCreateInfo *vertexInput = nullptr);
 
-  /**
-   * Glyph index of a character in overlay.slang's FONT table (must match its order).
-   *
-   * @return the glyph index of `c` (case-insensitive), or 0 (space) if the font lacks it.
-   */
-  static uint8_t overlayGlyphIndex(char c);
-
-  /**
-   * Draw the HUD on the presented image after TAA: top-right debug text (FPS, geometry path, terrain view, player
-   * position), the selected block's texture, the crosshair and health.
-   *
-   * @param imageIndex Swapchain image to draw on.
-   */
-  void recordOverlay(vk::raii::CommandBuffer &commandBuffer, uint32_t imageIndex);
-
-  /** Copy the swapchain image (color attachment, after the overlay) to screenshotBuffer; leaves it transfer-source. */
-  void recordScreenshotCopy(vk::raii::CommandBuffer &commandBuffer, uint32_t imageIndex);
-
-  /** Wait for the frame with the screenshot copy, write it as a PNG (RGBA), and close the window. */
-  void writeScreenshot();
-
-  /** Build this frame's GUI (gui.hpp): HUD and the F3+F4 switcher, then draw it in one instanced call. */
-  void recordGui(vk::raii::CommandBuffer &commandBuffer);
-
   /** Create the Hi-Z set layout, pipeline layout and the two pyramid build pipelines (hzb.slang). */
   void createHzbPipelines();
 
@@ -1034,10 +831,7 @@ private:
    */
   void createHzbResources();
 
-  /** Build the Hi-Z pyramid from the resolved depth after the scene pass, for the next frame's taskMain. */
-  void recordHzb(vk::raii::CommandBuffer &commandBuffer);
-
-  /** Create the chunk compute set layout (22 storage buffers), its pipeline layout and the Hi-Z pipelines. */
+  /** Create the chunk compute set layout (CHUNK_COMPUTE_BINDINGS storage buffers) and its pipeline layout. */
   void createChunkComputeLayout();
 
   /**
@@ -1084,10 +878,39 @@ private:
   void createTextureImage(const stbi_uc *pixels, int texWidth, int texHeight, vk::raii::Image &image,
                           vk::raii::DeviceMemory &imageMemory, uint32_t mipLevels = TEXTURE_MIP_LEVELS);
 
-  /** Load the block registry, resolve the terrain block IDs, and upload every texture frame to the bindless array. */
+  /**
+   * Add a texture to the end of the bindless array (createTextureImage).
+   *
+   * @param pixels `width` x `height` RGBA8 texels.
+   * @return its bindless slot; throws if the array is full.
+   */
+  uint32_t addTexture(const stbi_uc *pixels, int width, int height, uint32_t mipLevels = TEXTURE_MIP_LEVELS);
+
+  /**
+   * Load the block registry, resolve the terrain block IDs, upload every texture (block frames, GUI sprites, font,
+   * destroy stages) to the bindless array, and set up the GUI context and creative catalog.
+   */
   void createTextureImages();
 
-  /** Upload the per-face block table (GpuBlockFace), read by the shaders by block ID and normal. */
+  /** Registry IDs of the terrain layer, filler, deep and tree blocks (world.hpp names). */
+  void resolveTerrainBlockIds();
+
+  /** Upload every animation frame of the registry's textures; fills textureSlots and textureFrames. */
+  void loadBlockTextures();
+
+  /** Upload the GUI sprites (textures/gui, with their .mcmeta scaling) and the bitmap font. */
+  void loadGuiTextures();
+
+  /** Upload the block-breaking crack stages (outline.slang crackFragmentMain); sets destroyStageSlot. */
+  void loadDestroyStageTextures();
+
+  /** Point the GUI context at the sprites and font, and build each block's inventory icon. */
+  void initGuiContext();
+
+  /** List the registry's creative blocks for the creative tabs. */
+  void buildCreativeCatalog();
+
+  /** Upload the per-face block table (gpu::BlockFace), read by the shaders by block ID and normal. */
   void createBlockFaceBuffer();
 
   /** Create a mipmapped view per texture frame. */
@@ -1144,14 +967,53 @@ private:
   std::pair<vk::raii::Buffer, vk::raii::DeviceMemory> createBuffer(vk::DeviceSize size, vk::BufferUsageFlags usage,
                                                                    vk::MemoryPropertyFlags properties);
 
+  /**
+   * Create a host-visible, coherent, persistently mapped buffer and append it, its memory and its mapping to the
+   * per-frame vectors.
+   */
+  template <typename Mapped>
+  void appendMappedBuffer(vk::DeviceSize size, vk::BufferUsageFlags usage, std::vector<vk::raii::Buffer> &buffers,
+                          std::vector<vk::raii::DeviceMemory> &memories, std::vector<Mapped *> &mapped);
+
+  /**
+   * Create a device-local buffer holding a copy of `data`, uploaded through a staging buffer (waits for the copy).
+   *
+   * @param size Size in bytes.
+   * @param usage Usage besides transfer dst.
+   * @return the buffer and its memory.
+   */
+  std::pair<vk::raii::Buffer, vk::raii::DeviceMemory> createDeviceLocalBuffer(const void *data, vk::DeviceSize size,
+                                                                              vk::BufferUsageFlags usage);
+
   /** Create a persistently mapped uniform buffer per frame in flight. */
   void createUniformBuffers();
+
+  /** Create the per-frame mapped instance buffers: GUI quads (guiPipeline) and item entities. */
+  void createInstanceBuffers();
 
   /**
    * Create the GPU clipmap's buffers: quads, offsets, heights, counts, the static quad index buffer, the work pool
    * and the per-frame host-visible lists and readbacks.
    */
   void createChunkBuffers();
+
+  /** Create the mapped, zeroed buffer of the Minecraft world type's seed tables (compute binding 21). */
+  void createMcTablesBuffer();
+
+  /** Upload the smooth LOD grid's triangle list (LOD_GRID_SIDE^2 vertices). */
+  void createLodGridIndexBuffer();
+
+  /** Upload the smooth near terrain's static quad index pattern (VERTEX_QUADS_PER_INSTANCE quads). */
+  void createQuadIndexBuffer();
+
+  /** Create the mapped edited-voxel page pool and the per-frame, zeroed hash index buffers. */
+  void createOverrideBuffers();
+
+  /**
+   * Create the GPU clipmap's mapped per-frame buffers: smooth LOD instances, chunk coordinates, neighbor LODs, new
+   * and retired column lists, and the quad count readback.
+   */
+  void createPerFrameChunkBuffers();
 
   /**
    * Create every buffer sized by workPoolCapacity (compute bindings 5, 6, 13, 16, 17 and 18). Contents start
@@ -1170,66 +1032,8 @@ private:
   /** Create the CPU-meshed chunks' device buffers (cleared to no clusters) and per-frame staging buffers. */
   void createCpuChunkBuffers();
 
-  /**
-   * Tick fluids, break (left) / place (right) blocks on click or hold, then pick the block to outline (after editing,
-   * so the outline moves on at once).
-   *
-   * @param eye Camera position, in world blocks.
-   * @param frameDeltaSeconds Frame time, in seconds (drives the 20 Hz interaction ticks).
-   */
-  void updateBlockInteraction(const glm::vec3 &eye, float frameDeltaSeconds);
-
-  /**
-   * Pick block (middle click), like vanilla: select the block's hotbar slot if it has one; otherwise creative puts a
-   * stack in an empty hotbar slot (or the selected one), survival swaps it in from main storage if it is there.
-   */
-  void pickBlock(uint16_t block, bool creative);
-
-  /** Q: drop one item from the selected slot (Ctrl: the whole stack). */
-  void dropSelected(bool wholeStack);
-
-  /** Throw a stack from the player as an item entity (Q, or out of a screen), like vanilla Player.drop. */
-  void dropItem(const ItemStack &stack);
-
-  /** Density (kg/m^3) of a block's dropped item. */
-  double itemDensity(uint16_t blockId) const;
-
-  /** Random spin for a new drop, rad/s. */
-  glm::dvec3 randomSpin(std::uint32_t seed) const;
-
-  /** Survival break: the block's drop pops out of the cell (vanilla Block.popResource). */
-  void dropBrokenBlock(const cpuworld::BlockXYZ &cell, uint16_t blockId);
-
-  /**
-   * Run the item entities' 20 Hz ticks for this frame (physics on itemPool, then merging and pickup), and drop the
-   * inventory when the player has died since the last call.
-   */
-  void updateItems(float frameDeltaSeconds);
-
-  /**
-   * Survival destroy progress per tick on a block, by hand (Minecraft's getDestroyProgress): 1 / (hardness * 30),
-   * or 1 / (hardness * 100) for blocks that need a tool; 5x slower with the eyes underwater or off the ground.
-   *
-   * @return progress per tick; >= 1 breaks instantly.
-   */
-  float destroyProgressPerTick(const cpuworld::BlockXYZ &cell) const;
-
-  // world.dat payload version (inside save::kFormatVersion's envelope).
-  static constexpr uint32_t WORLD_DATA_VERSION = 1;
-
-  /** Player, look, inventory and saved hotbars as world.dat's payload. */
-  std::vector<uint8_t> encodeWorldData() const;
-
-  /** Restore world.dat's player and inventory, if the world has one. @return whether it did. */
-  bool restoreWorldData();
-
-  /**
-   * Store everything that changed: loaded edited columns, items in loaded columns (items in unloaded columns are
-   * moved into the store), player and inventory; the writer thread puts it on disk.
-   */
-  void saveWorld();
-
-  /** Create the CPU world with the registry's terrain block IDs and spawn the player (ENGINE_SPAWN overrides the spot). */
+  /** Create the CPU world with the registry's terrain block IDs and the game on it, placing the player from the save
+   *  (or ENGINE_SPAWN). */
   void createCpuWorld(const std::string &worldName);
 
   /**
@@ -1258,8 +1062,14 @@ private:
    */
   void updateCpuWorld(const glm::vec3 &eye, uint32_t frame);
 
-  /** Record this frame's CPU geometry transfers (clears of hidden / freed clusters, then staging copies) before its draws. */
+  /**
+   * Record this frame's CPU geometry transfers (clears of hidden / freed clusters, then staging copies) before its
+   * draws.
+   */
   void recordCpuUploads(vk::raii::CommandBuffer &commandBuffer);
+
+  /** Empty this frame's CPU geometry transfer lists (keeps their capacity). */
+  void clearCpuUploadLists();
 
   /**
    * Submit an async clipmap cull when the view leaves the last submitted one's cover, apply a finished result when
@@ -1295,7 +1105,10 @@ private:
   // Scene descriptor sets per frame: GPU clipmap, CPU chunks, and the translucent clusters of each.
   static constexpr uint32_t SCENE_SET_KINDS = 4u;
 
-  /** Create the shared descriptor pool for the scene, TAA and chunk compute sets (update-after-bind for the textures). */
+  /** The per-frame scene sets of each kind: GPU clipmap, CPU chunks, CPU translucent, GPU translucent. */
+  std::array<std::vector<vk::raii::DescriptorSet> *, SCENE_SET_KINDS> sceneDescriptorSetsByKind();
+
+  /** Create the shared descriptor pool for the scene, TAA and chunk compute sets (update-after-bind textures). */
   void createDescriptorPool();
 
   /**
@@ -1303,6 +1116,12 @@ private:
    * written separately by createHzbResources.
    */
   void createDescriptorSets();
+
+  /** Allocate the per-frame scene sets of every kind and write all their bindings but 7 and 8. */
+  void createSceneDescriptorSets();
+
+  /** Allocate the per-frame chunk compute sets and write all CHUNK_COMPUTE_BINDINGS bindings. */
+  void createChunkComputeDescriptorSets();
 
   /**
    * Write the TAA sets (one per history image read) and the translucent scene sets' resolved-depth binding. Done once
@@ -1342,11 +1161,6 @@ private:
 
 #pragma region Command Recording
   /**
-   * Frustum-cull the CPU-meshed chunks (each whole 32^3 cube against 5 planes, no far plane) into runs of visible
-   * slots, so the mesh path only launches task groups over those. Gaps of up to 2 slots are merged to keep the draw
-   * count down; the task shader's per-cluster test drops what slips through.
-   */
-  /**
    * Smooth mode: write this frame's smooth LOD instances, one per live GPU column whose tile (over the whole terrain
    * height range) is in the culling frustum.
    *
@@ -1354,6 +1168,11 @@ private:
    */
   uint32_t buildSmoothLodInstances();
 
+  /**
+   * Frustum-cull the CPU-meshed chunks (each whole 32^3 cube against 5 planes, no far plane) into runs of visible
+   * slots, so the mesh path only launches task groups over those. Gaps of up to 2 slots are merged to keep the draw
+   * count down; the task shader's per-cluster test drops what slips through.
+   */
   void buildCpuVisibleSlotRuns();
 
   /**
@@ -1365,16 +1184,116 @@ private:
   void recordCommandBuffer(uint32_t imageIndex);
 
   /**
+   * Move this frame's render targets, the acquired swapchain image and the TAA history it writes into their first
+   * layouts, each after the previous frame's last use of it.
+   */
+  void recordRenderTargetTransitions(uint32_t imageIndex);
+
+  /**
+   * The MSAA scene pass: clear, then the terrain's opaque and cutout draws and the dropped items. Resolves depth into
+   * resolvedDepthImage; writes TIMESTAMP_OPAQUE between the two terrain passes.
+   */
+  void recordScenePass(vk::raii::CommandBuffer &commandBuffer);
+
+  /**
+   * Record the terrain draws of one scene pass: CPU-meshed near chunks first, so the GPU clipmap's fragments behind
+   * them (whole far hillsides) fail the early depth test instead of being shaded and overwritten. Smooth mode draws no
+   * cubes: the clipmap as heightfields (opaque pass only: its trees are left out) and the CPU chunks' smooth surfaces.
+   *
+   * @param geometryPass gpu::GEOMETRY_PASS_OPAQUE or gpu::GEOMETRY_PASS_CUTOUT.
+   * @param smoothLodInstances This frame's buildSmoothLodInstances count (0 outside smooth mode).
+   */
+  void drawTerrain(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass, uint32_t smoothLodInstances);
+
+  /** Push gpu::GeometryPushConstants for the next terrain draw; the tint applies only in the debug terrain view. */
+  void pushGeometry(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass, uint32_t clusterCount,
+                    uint32_t debugTint, uint32_t clusterBase = 0u, gpu::int3 smoothOrigin = {});
+
+  /** Bind the mesh path's pipeline for `geometryPass` again (after a smooth draw changed it). */
+  void bindMeshPipeline(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass);
+
+  /** Launch mesh task groups over `clusterCount` clusters from `clusterBase`; does nothing for none. */
+  void drawClusters(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass, uint32_t clusterCount,
+                    uint32_t debugTint, uint32_t clusterBase);
+
+  /** Draw the CPU-meshed chunks' clusters: only the slot runs that passed buildCpuVisibleSlotRuns' frustum cull. */
+  void drawCpuClusters(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass);
+
+  /** Draw the GPU clipmap's clusters with the indirect task count finalizeWork wrote. */
+  void drawLodClusters(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass);
+
+  /**
+   * Smooth mode's CPU terrain: one indexed draw per visible chunk over its Surface Nets quads (the opaque surface in
+   * the opaque pass, the foliage surface in the cutout pass), with the shared {0,1,2, 0,2,3} + 4q index pattern
+   * (VERTEX_QUADS_PER_INSTANCE quads at a time). Rebinds the mesh pipeline afterwards.
+   */
+  void drawCpuSmooth(vk::raii::CommandBuffer &commandBuffer, uint32_t geometryPass);
+
+  /**
+   * Smooth mode's GPU clipmap (opaque pass): one heightfield grid instance per live column in the frustum. Rebinds
+   * the mesh pipeline afterwards.
+   */
+  void drawLodSmooth(vk::raii::CommandBuffer &commandBuffer, uint32_t instanceCount);
+
+  /**
+   * The water pass over the scene pass's MSAA targets: the translucent (ocean) draws and the block outline, then the
+   * color and motion resolves TAA reads.
+   */
+  void recordWaterPass(vk::raii::CommandBuffer &commandBuffer);
+
+  /** Resolve the scene with TAA into the swapchain image and this frame's history image. */
+  void recordTaaPass(vk::raii::CommandBuffer &commandBuffer, uint32_t imageIndex);
+
+  /** Move the swapchain image to the present layout after the overlay (or the screenshot copy). */
+  void recordPresentTransition(uint32_t imageIndex);
+
+  /**
    * Record the GPU clipmap's chunk compute for this frame, if anything changed: full-rebuild clears, retiring and
    * allocating work slots, height generation, meshing, quad compaction and the readback of the quad counts.
    */
   void recordChunkCompute(vk::raii::CommandBuffer &commandBuffer);
 
+  /**
+   * Draw the dropped items (item_entity.slang) at the end of the opaque pass: build this frame's cube instances,
+   * interpolated between ticks, bobbing and spinning like vanilla's ItemEntityRenderer.
+   */
+  void recordItemEntities(vk::raii::CommandBuffer &commandBuffer);
+
+  /** Draw the targeted block's outline; last draw of the scene pass (reuses its viewport and scissor). */
+  void recordOutline(vk::raii::CommandBuffer &commandBuffer);
+
+  /**
+   * Glyph index of a character in overlay.slang's FONT table (must match its order).
+   *
+   * @return the glyph index of `c` (case-insensitive), or 0 (space) if the font lacks it.
+   */
+  static uint8_t overlayGlyphIndex(char c);
+
+  /**
+   * Draw the HUD on the presented image after TAA: top-right debug text (FPS, geometry path, terrain view, player
+   * position), the selected block's texture, the crosshair and health.
+   *
+   * @param imageIndex Swapchain image to draw on.
+   */
+  void recordOverlay(vk::raii::CommandBuffer &commandBuffer, uint32_t imageIndex);
+
+  /** Copy the swapchain image (color attachment, after the overlay) to screenshotBuffer; leaves it transfer-source. */
+  void recordScreenshotCopy(vk::raii::CommandBuffer &commandBuffer, uint32_t imageIndex);
+
+  /** Wait for the frame with the screenshot copy, write it as a PNG (RGBA), and close the window. */
+  void writeScreenshot();
+
+  /** Build this frame's GUI (gui.hpp): HUD and the F3+F4 switcher, then draw it in one instanced call. */
+  void recordGui(vk::raii::CommandBuffer &commandBuffer);
+
+  /** Build the Hi-Z pyramid from the resolved depth after the scene pass, for the next frame's taskMain. */
+  void recordHzb(vk::raii::CommandBuffer &commandBuffer);
+
   /** Record a synchronization2 layout transition of mip 0 / layer 0 of `image` into this frame's command buffer. */
-  void transition_image_layout(vk::Image image, vk::ImageLayout old_layout, vk::ImageLayout new_layout,
-                               vk::AccessFlags2 src_access_mask, vk::AccessFlags2 dst_access_mask,
-                               vk::PipelineStageFlags2 src_stage_mask, vk::PipelineStageFlags2 dst_stage_mask,
-                               vk::ImageAspectFlags image_aspect_flags);
+  void transitionImageLayout(vk::Image image, vk::ImageLayout oldLayout, vk::ImageLayout newLayout,
+                             vk::AccessFlags2 srcAccessMask, vk::AccessFlags2 dstAccessMask,
+                             vk::PipelineStageFlags2 srcStageMask, vk::PipelineStageFlags2 dstStageMask,
+                             vk::ImageAspectFlags aspectMask);
 #pragma endregion
 
 #pragma region Frame Sync
@@ -1413,13 +1332,30 @@ private:
    */
   void updateOverridePages(uint32_t currentImage);
 
-  /**
-   * Per-frame CPU update: camera, player, block interaction, LOD distances, clipmap and CPU world, the remesh plan,
-   * and this frame's uniform buffer (jittered reverse-Z projection, cull matrices, fog and Hi-Z parameters).
-   *
-   * @param currentImage Frame in flight (indexes the per-frame buffers, not the swapchain).
-   */
-  void updateUniformBuffer(uint32_t currentImage);
+  // What the camera sees this frame, shared by the streaming and the uniforms.
+  struct FrameView {
+    glm::vec3 eye{};
+    glm::mat4 view{1.0f}; // world space: culling, LOD and streaming
+    // Camera-relative rendering (SceneUniforms::renderOrigin): drawn positions are relative to renderOrigin, so they
+    // stay small floats however far the player travels.
+    glm::ivec3 renderOrigin{0};
+    glm::vec3 eyeRelative{}; // eye - renderOrigin, from the double-precision eye
+    glm::mat4 relativeView{1.0f};
+    glm::vec3 front{};
+    glm::vec3 right{};
+    glm::vec3 up{};
+    float fov = 0.0f;           // LOD and clipmap FOV (zoom applied, sprint widening not)
+    float projectionFov = 0.0f; // drawn FOV
+    float aspectRatio = 1.0f;
+  };
+  /** Seconds since the last call (lastFrameDeltaSeconds). */
+  float advanceFrameClock();
+  /** The camera's view this frame; also refreshes the LOD distances when the FOV or window size changed. */
+  FrameView frameView();
+  /** Move the clipmap and the CPU world with the view, take finished LOD pyramids, and plan this frame's remesh. */
+  void updateTerrainStreaming(const FrameView &frame, uint32_t currentImage);
+  /** Projection (reverse-Z, TAA jitter) and every other scene uniform, into this frame's uniform buffer. */
+  void writeSceneUniforms(const FrameView &frame, uint32_t currentImage);
 #pragma endregion
 
 #pragma region Frame Submit
@@ -1428,6 +1364,13 @@ private:
    * record, submit and present; recreates the swapchain when it is out of date or resized.
    */
   void drawFrame();
+
+  /**
+   * Act on this frame slot's quad-count readback, if one is pending and still current: grow the work pool when
+   * allocateWork ran dry, force a full rebuild when QuadBuffer overflowed, or schedule a compaction when it holds too
+   * much garbage, is nearly full, or its work slots are sparse. Call after the frame's fence wait.
+   */
+  void applyQuadCountReadback();
 
   /** The world screen's frame: clear the swapchain image and draw the menu text (no world exists yet). */
   void drawMenuFrame();
@@ -1497,7 +1440,7 @@ private:
   /** Create the pipeline cache, seeded from PIPELINE_CACHE_FILE when its header matches this GPU and driver. */
   void createPipelineCache();
 
-  /** Write the pipeline cache to PIPELINE_CACHE_FILE (via a temporary file, so an interrupted save never truncates it). */
+  /** Write the pipeline cache to PIPELINE_CACHE_FILE via a temporary file: an interrupted save never truncates it. */
   void savePipelineCache();
 
   /**

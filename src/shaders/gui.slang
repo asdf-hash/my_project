@@ -6,7 +6,7 @@
 [[vk::binding(11, 0)]]
 Texture2D textures[];
 
-// First bytes of OverlayParams in renderer.cpp (the GUI shares its pipeline layout).
+// First bytes of OverlayParams (gpu_shared.hlsl): the GUI shares the overlay's pipeline layout.
 struct GuiParams {
   float2 screenSize;
 };
@@ -14,10 +14,8 @@ struct GuiParams {
 [[vk::push_constant]]
 ConstantBuffer<GuiParams> params;
 
-// Must match gui::Quad / gui::QuadKind in gui.hpp.
-static const uint KIND_SPRITE = 0u;
-static const uint KIND_FILL = 1u;
-static const uint KIND_BLOCK_ICON = 2u;
+#include "shading_shared.hlsl"
+// Quad kinds: GUI_KIND_* (gpu_constants.hlsl, gui::QuadKind). Layout: gui::Quad in gui.hpp.
 
 struct QuadInput {
   [[vk::location(0)]] float4 rect : RECT;     // screen pixels: x, y, w, h
@@ -33,15 +31,6 @@ struct GuiVertex {
   nointerpolation float2 extent : TEXCOORD2;
   nointerpolation uint4 data : TEXCOORD3;
 };
-
-/** sRGB transfer function, linear to encoded. */
-float3 linearToSrgb(float3 c) {
-  return select(c <= 0.0031308f, c * 12.92f, 1.055f * pow(max(c, 0.0f), 1.0f / 2.4f) - 0.055f);
-}
-/** sRGB transfer function, encoded to linear. */
-float3 srgbToLinear(float3 c) {
-  return select(c <= 0.04045f, c / 12.92f, pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f));
-}
 
 /** RGBA8 (R in the low byte) to 0..1. */
 float4 unpackColor(uint bits) {
@@ -103,8 +92,7 @@ float4 blockIcon(float2 local, uint topTexture, uint sideTexture, float3 tint) {
     texture = sideTexture;
     shade = 0.41f;
   }
-  const int2 texel = clamp(int2(floor(uv * 16.0f)), int2(0, 0), int2(15, 15));
-  const float4 color = textures[NonUniformResourceIndex(texture)].Load(int3(texel, 0));
+  const float4 color = textures[NonUniformResourceIndex(texture)].Load(int3(blockTexel(uv), 0));
   if (color.a < 0.5f) {
     return float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
@@ -115,10 +103,10 @@ float4 blockIcon(float2 local, uint topTexture, uint sideTexture, float3 tint) {
 float4 guiFragmentMain(GuiVertex input) : SV_Target0 {
   const float4 tint = unpackColor(input.data.y);
   const uint kind = input.data.z;
-  if (kind == KIND_FILL) {
+  if (kind == GUI_KIND_FILL) {
     return float4(srgbToLinear(tint.rgb), tint.a);
   }
-  if (kind == KIND_BLOCK_ICON) {
+  if (kind == GUI_KIND_BLOCK_ICON) {
     return blockIcon((input.local - 0.5f) * 16.0f, input.data.x, input.data.w, tint.rgb);
   }
   // Sprite: texel within the source region; extent > source size repeats it (tiling).

@@ -1,12 +1,72 @@
-// VulkanEngine: CPU world streaming and uploads, clipmap visibility.
+// VulkanEngine: starting a world, CPU world streaming and uploads, clipmap visibility.
 #include "vulkan_engine.hpp"
+
+#include "game.hpp"
+
+namespace {
+
+// Every stage that reads CPU chunk geometry (clusters, quads, smooth vertices) and how; uploads wait for and release to
+// these.
+constexpr vk::PipelineStageFlags2 kCpuGeometryReadStages =
+    vk::PipelineStageFlagBits2::eTaskShaderEXT | vk::PipelineStageFlagBits2::eMeshShaderEXT |
+    vk::PipelineStageFlagBits2::eVertexShader | vk::PipelineStageFlagBits2::eVertexAttributeInput;
+constexpr vk::AccessFlags2 kCpuGeometryReadAccess =
+    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eVertexAttributeRead;
+
+// Bytes of one chunk slot in a cluster buffer.
+constexpr vk::DeviceSize kChunkClusterBytes = sizeof(gpu::QuadCluster) * gpu::CLUSTERS_PER_CHUNK;
+
+/** Staging bytes an event's meshes take: quads and their chunk offsets (8 bytes each), smooth vertices, clusters. */
+vk::DeviceSize stagingBytes(const cpuworld::ColumnMeshEvent &event) {
+  vk::DeviceSize bytes = 0;
+  for (const cpuworld::ChunkMesh &mesh : event.chunks) {
+    bytes += 2u * sizeof(uint64_t) * mesh.quads.size() + sizeof(cpuworld::SmoothVertex) * mesh.smoothVertices.size() +
+             sizeof(mesh.clusters) + sizeof(mesh.translucentClusters);
+  }
+  return bytes;
+}
+
+} // namespace
+
+void VulkanEngine::startWorld(const worldselect::Choice &choice) {
+  const std::filesystem::path directory = save::worldDirectory(choice.name);
+  std::optional<save::WorldInfo> info = save::readWorldInfo(directory);
+  if (!info) {
+    // A world from before level.dat is Default; a new one takes the requested type and seed.
+    std::error_code error;
+    const bool exists = std::filesystem::exists(directory, error);
+    info = exists || !choice.create ? save::WorldInfo{} : *choice.create;
+    save::writeWorldInfo(directory, *info);
+  }
+  const auto type = static_cast<worldgen::WorldType>(info->type) == worldgen::WorldType::Minecraft
+                        ? worldgen::WorldType::Minecraft
+                        : worldgen::WorldType::Default;
+  worldgen::setActive(type, info->seed, info->seeded != 0);
+  std::clog << "World type: " << worldgen::typeName(type) << ", seed " << info->seed
+            << (info->seeded != 0 ? "" : " (legacy: terrain ignores the seed)") << '\n';
+  if (type == worldgen::WorldType::Minecraft) {
+    const mcseed::Tables &tables = worldgen::activeMcTables();
+    std::memcpy(mcTablesMapped, tables.perm.data(), sizeof(tables.perm));
+    std::memcpy(static_cast<uint8_t *>(mcTablesMapped) + sizeof(tables.perm), tables.offsets.data(),
+                sizeof(tables.offsets));
+  }
+  createChunkComputePipelines(type);
+  createCpuWorld(choice.name);
+  applyTestEnvironment();
+  applyDebugEnvironment();
+  savePipelineCache(); // every pipeline exists now; saved again on exit
+  worldMenu.reset();
+  worldStarted = true;
+  glfwSetWindowTitle(window, ("Vulkan - " + choice.name).c_str());
+}
 
 void VulkanEngine::createCpuWorld(const std::string &worldName) {
   cpuworld::TerrainBlockIds blockIds;
   for (size_t layer = 0; layer < blockIds.top.size(); ++layer) {
-    blockIds.top[layer] = static_cast<uint16_t>(terrainLayerBlocks[layer]);
-    blockIds.filler[layer] = static_cast<uint16_t>(terrainLayerFillerBlocks[layer]);
-    blockIds.deep[layer] = static_cast<uint16_t>(terrainLayerDeepBlocks[layer]);
+    const auto glmLayer = static_cast<glm::length_t>(layer); // the layer blocks are glm vectors
+    blockIds.top[layer] = static_cast<uint16_t>(terrainLayerBlocks[glmLayer]);
+    blockIds.filler[layer] = static_cast<uint16_t>(terrainLayerFillerBlocks[glmLayer]);
+    blockIds.deep[layer] = static_cast<uint16_t>(terrainLayerDeepBlocks[glmLayer]);
   }
   blockIds.ocean = static_cast<uint16_t>(blockRegistry.idOf("ocean"));
   blockIds.log = static_cast<uint16_t>(treeLogBlock);
@@ -21,29 +81,33 @@ void VulkanEngine::createCpuWorld(const std::string &worldName) {
         const std::optional<save::SavedColumn> saved = store->loadColumn(cx, cz);
         return saved ? cpuworld::generateSavedColumn(cx, cz, blockIds, *saved) : nullptr;
       });
-  cpuWorld->setUnloadHook([this](std::shared_ptr<const cpuworld::Column> column) { pyramidBuilder->submit(std::move(column)); });
+  cpuWorld->setUnloadHook(
+      [this](std::shared_ptr<const cpuworld::Column> column) { pyramidBuilder->submit(std::move(column)); });
   // Every saved edit shows in the distant terrain from the start.
   for (const auto &[cx, cz] : worldStore->savedColumns()) {
     pyramidBuilder->submitSaved(cx, cz);
   }
   std::clog << "World: " << worldStore->directory().string() << '\n';
-  if (std::getenv("ENGINE_SPAWN") == nullptr && restoreWorldData()) {
+  game = std::make_unique<Game>(Game::Services{
+      .window = window,
+      .world = cpuWorld.get(),
+      .store = worldStore,
+      .blocks = &blockRegistry,
+      .gui = &guiContext,
+      .creativeCatalog = creativeCatalog,
+      .cursorToGui = [this](double x, double y) { return cursorToGui(x, y); }});
+  // ENGINE_SPAWN="x,z[,above]" spawns over world block (x, z), `above` blocks over the ground (testing).
+  const char *spawnOverride = std::getenv("ENGINE_SPAWN");
+  if (spawnOverride == nullptr && game->restore()) {
     return;
   }
-  // ENGINE_SPAWN="x,z[,above]" spawns over world block (x, z), `above` blocks over the ground (testing).
   int32_t spawnX = 0;
   int32_t spawnZ = 0;
   int32_t spawnAbove = 0;
-  if (const char *env = std::getenv("ENGINE_SPAWN"); env != nullptr) {
-    std::sscanf(env, "%d,%d,%d", &spawnX, &spawnZ, &spawnAbove);
+  if (spawnOverride != nullptr) {
+    std::sscanf(spawnOverride, "%d,%d,%d", &spawnX, &spawnZ, &spawnAbove);
   }
-  const int32_t spawnHeight =
-      std::max(static_cast<int32_t>(std::floor(terrain::sampleHeight(spawnX, spawnZ))), world::kMinTerrainHeight) +
-      spawnAbove;
-  player.spawn({spawnX + 0.5, static_cast<double>(spawnHeight), spawnZ + 0.5});
-  if (spawnAbove > 0) {
-    player.setSpectator(); // stay up there (no gravity)
-  }
+  game->spawnAt(spawnX, spawnZ, spawnAbove);
 }
 
 uint64_t VulkanEngine::cpuColumnKey(int32_t cx, int32_t cz) {
@@ -51,7 +115,7 @@ uint64_t VulkanEngine::cpuColumnKey(int32_t cx, int32_t cz) {
 }
 
 void VulkanEngine::stageCpuClusters(const CpuChunkAllocation &chunk, uint32_t frame) {
-  const vk::DeviceSize slotOffset = QUAD_CLUSTER_SIZE * QUAD_CLUSTERS_PER_CHUNK * chunk.slot;
+  const vk::DeviceSize slotOffset = kChunkClusterBytes * chunk.slot;
   std::memcpy(cpuStagingMapped[frame] + cpuStagingUsed, chunk.clusters.data(), sizeof(chunk.clusters));
   cpuClusterCopies.push_back({cpuStagingUsed, slotOffset, sizeof(chunk.clusters)});
   cpuStagingUsed += sizeof(chunk.clusters);
@@ -63,7 +127,7 @@ void VulkanEngine::stageCpuClusters(const CpuChunkAllocation &chunk, uint32_t fr
 
 void VulkanEngine::updateCpuWorld(const glm::vec3 &eye, uint32_t frame) {
   const cpuworld::ChunkXZ desiredCenter{cpuworld::floorDiv(static_cast<int32_t>(std::floor(eye.x)), CHUNK_SIZE),
-                                  cpuworld::floorDiv(static_cast<int32_t>(std::floor(eye.z)), CHUNK_SIZE)};
+                                        cpuworld::floorDiv(static_cast<int32_t>(std::floor(eye.z)), CHUNK_SIZE)};
   const std::optional<cpuworld::ChunkXZ> appliedCenter =
       lastAppliedClipmapView ? lastAppliedClipmapView->cpuRegionCenter : std::nullopt;
   const auto shouldShow = [&](int32_t cx, int32_t cz) {
@@ -82,22 +146,15 @@ void VulkanEngine::updateCpuWorld(const glm::vec3 &eye, uint32_t frame) {
   cpuWorld->update(desiredCenter, pinned);
   for (auto &event : cpuWorld->takeMeshEvents()) {
     // Dropped items live with their column: saved and removed when it unloads, back when it loads.
-    if (worldStore != nullptr && !event.partial) {
-      if (event.removed) {
-        worldStore->storeItems(event.cx, event.cz, items.saveColumn(event.cx, event.cz, CHUNK_SIZE, true));
-      } else {
-        items.loadSaved(worldStore->takeItems(event.cx, event.cz));
-      }
+    if (event.kind == cpuworld::ColumnMeshEvent::Kind::Removed) {
+      game->columnUnloaded(event.cx, event.cz);
+    } else if (event.kind == cpuworld::ColumnMeshEvent::Kind::Loaded) {
+      game->columnLoaded(event.cx, event.cz);
     }
     cpuPendingEvents.push_back(std::move(event));
   }
 
-  cpuQuadCopies.clear();
-  cpuOffsetCopies.clear();
-  cpuSmoothCopies.clear();
-  cpuClusterCopies.clear();
-  cpuTranslucentClusterCopies.clear();
-  cpuClearedSlots.clear();
+  clearCpuUploadLists();
   cpuStagingUsed = 0;
   std::byte *staging = cpuStagingMapped[frame];
 
@@ -120,11 +177,7 @@ void VulkanEngine::updateCpuWorld(const glm::vec3 &eye, uint32_t frame) {
 
   while (!cpuPendingEvents.empty()) {
     cpuworld::ColumnMeshEvent &event = cpuPendingEvents.front();
-    vk::DeviceSize bytes = 0;
-    for (const cpuworld::ChunkMesh &mesh : event.chunks) {
-      bytes += 2u * sizeof(uint64_t) * mesh.quads.size() + sizeof(cpuworld::SmoothVertex) * mesh.smoothVertices.size() +
-               sizeof(mesh.clusters) + sizeof(mesh.translucentClusters);
-    }
+    const vk::DeviceSize bytes = stagingBytes(event);
     if (cpuStagingUsed != 0u && cpuStagingUsed + bytes > CPU_STAGING_BYTES) {
       break; // next frame
     }
@@ -195,7 +248,7 @@ void VulkanEngine::updateCpuWorld(const glm::vec3 &eye, uint32_t frame) {
     };
 
     const auto existing = cpuColumns.find(columnKey);
-    if (event.partial) {
+    if (event.kind == cpuworld::ColumnMeshEvent::Kind::Remeshed) {
       // Block edit: swap only the remeshed chunks. A column already unloaded again has nothing to update.
       if (existing != cpuColumns.end()) {
         CpuColumnGpu &column = existing->second;
@@ -217,7 +270,7 @@ void VulkanEngine::updateCpuWorld(const glm::vec3 &eye, uint32_t frame) {
         }
         cpuColumns.erase(existing);
       }
-      if (!event.removed) {
+      if (event.kind == cpuworld::ColumnMeshEvent::Kind::Loaded) {
         CpuColumnGpu column{event.cx, event.cz, shouldShow(event.cx, event.cz), {}};
         for (cpuworld::ChunkMesh &mesh : event.chunks) {
           uploadChunk(column, mesh);
@@ -234,24 +287,28 @@ void VulkanEngine::updateCpuWorld(const glm::vec3 &eye, uint32_t frame) {
   }
 }
 
+void VulkanEngine::clearCpuUploadLists() {
+  cpuQuadCopies.clear();
+  cpuOffsetCopies.clear();
+  cpuSmoothCopies.clear();
+  cpuClusterCopies.clear();
+  cpuTranslucentClusterCopies.clear();
+  cpuClearedSlots.clear();
+}
+
 void VulkanEngine::recordCpuUploads(vk::raii::CommandBuffer &commandBuffer) {
   if (cpuQuadCopies.empty() && cpuClusterCopies.empty() && cpuClearedSlots.empty() && !cpuQuadCountDirty) {
     return;
   }
-  const vk::MemoryBarrier2 afterDraws{.srcStageMask = vk::PipelineStageFlagBits2::eTaskShaderEXT |
-                                                      vk::PipelineStageFlagBits2::eMeshShaderEXT |
-                                                      vk::PipelineStageFlagBits2::eVertexShader |
-                                                      vk::PipelineStageFlagBits2::eVertexAttributeInput,
-                                      .srcAccessMask = vk::AccessFlagBits2::eShaderRead |
-                                                       vk::AccessFlagBits2::eVertexAttributeRead,
+  const vk::MemoryBarrier2 afterDraws{.srcStageMask = kCpuGeometryReadStages,
+                                      .srcAccessMask = kCpuGeometryReadAccess,
                                       .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
                                       .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
   commandBuffer.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &afterDraws});
 
   for (const uint32_t slot : cpuClearedSlots) {
     for (const vk::Buffer buffer : {*cpuClusterBuffer, *cpuTranslucentClusterBuffer}) {
-      commandBuffer.fillBuffer(buffer, QUAD_CLUSTER_SIZE * QUAD_CLUSTERS_PER_CHUNK * slot,
-                               QUAD_CLUSTER_SIZE * QUAD_CLUSTERS_PER_CHUNK, 0u);
+      commandBuffer.fillBuffer(buffer, kChunkClusterBytes * slot, kChunkClusterBytes, 0u);
     }
   }
   if (!cpuClearedSlots.empty()) {
@@ -282,19 +339,10 @@ void VulkanEngine::recordCpuUploads(vk::raii::CommandBuffer &commandBuffer) {
 
   const vk::MemoryBarrier2 uploadsDone{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
                                        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                                       .dstStageMask = vk::PipelineStageFlagBits2::eTaskShaderEXT |
-                                                       vk::PipelineStageFlagBits2::eMeshShaderEXT |
-                                                       vk::PipelineStageFlagBits2::eVertexShader |
-                                                       vk::PipelineStageFlagBits2::eVertexAttributeInput,
-                                       .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                                                        vk::AccessFlagBits2::eVertexAttributeRead};
+                                       .dstStageMask = kCpuGeometryReadStages,
+                                       .dstAccessMask = kCpuGeometryReadAccess};
   commandBuffer.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &uploadsDone});
-  cpuQuadCopies.clear();
-  cpuOffsetCopies.clear();
-  cpuSmoothCopies.clear();
-  cpuClusterCopies.clear();
-  cpuTranslucentClusterCopies.clear();
-  cpuClearedSlots.clear();
+  clearCpuUploadLists();
 }
 
 void VulkanEngine::updateVisibleClipmap(const ClipmapView &view) {
@@ -302,8 +350,9 @@ void VulkanEngine::updateVisibleClipmap(const ClipmapView &view) {
     latestSubmittedClipmapSequence = clipmapCuller.submit(view);
     if (view.cpuRegionCenter) {
       inFlightCpuCenters.emplace_back(latestSubmittedClipmapSequence, *view.cpuRegionCenter);
-      constexpr size_t maxPinned = 8; // the culler only runs the newest pending job, so older ones mostly vanish
-      while (inFlightCpuCenters.size() > maxPinned) {
+      // The culler only runs the newest pending job, so older ones mostly vanish.
+      constexpr size_t kMaxPinnedCenters = 8;
+      while (inFlightCpuCenters.size() > kMaxPinnedCenters) {
         inFlightCpuCenters.pop_front();
       }
     }
@@ -347,9 +396,7 @@ void VulkanEngine::updateVisibleClipmap(const ClipmapView &view) {
 }
 
 bool VulkanEngine::clipmapViewCanCover(const ClipmapView &builtView, const ClipmapView &currentView,
-                                const ClipmapCoverTolerance &tolerance) {
-  const float maxPositionDelta = tolerance.maxPositionDelta;
-  const float minForwardDot = tolerance.minForwardDot;
+                                       const ClipmapCoverTolerance &tolerance) {
   const float dx = builtView.position[0] - currentView.position[0];
   const float dy = builtView.position[1] - currentView.position[1];
   const float dz = builtView.position[2] - currentView.position[2];
@@ -360,8 +407,9 @@ bool VulkanEngine::clipmapViewCanCover(const ClipmapView &builtView, const Clipm
   // Without frustum culling and unzoomed, the result doesn't depend on the view direction.
   const bool directionDependent =
       builtView.frustumCull || builtView.lodDistanceSquared != builtView.outsideLodDistanceSquared;
-  const bool directionCovered = !directionDependent || forwardDot >= minForwardDot;
-  return positionDeltaSquared <= maxPositionDelta * maxPositionDelta && directionCovered &&
+  const bool directionCovered = !directionDependent || forwardDot >= tolerance.minForwardDot;
+  const bool positionCovered = positionDeltaSquared <= tolerance.maxPositionDelta * tolerance.maxPositionDelta;
+  return positionCovered && directionCovered &&
          builtView.frustumCull == currentView.frustumCull &&
          builtView.lodDistanceSquared == currentView.lodDistanceSquared &&
          builtView.outsideLodDistanceSquared == currentView.outsideLodDistanceSquared &&

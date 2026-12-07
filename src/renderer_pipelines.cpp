@@ -1,6 +1,37 @@
 // VulkanEngine: descriptor set layouts, pipelines and descriptor sets.
 #include "vulkan_engine.hpp"
 
+namespace {
+
+constexpr vk::ColorComponentFlags WRITE_RGBA = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                                               vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+
+// Viewport and scissor are dynamic everywhere, so a resize rebuilds no pipeline.
+constexpr std::array<vk::DynamicState, 2> VIEWPORT_SCISSOR_STATES{vk::DynamicState::eViewport,
+                                                                  vk::DynamicState::eScissor};
+
+/** Color attachment written as is. */
+constexpr vk::PipelineColorBlendAttachmentState NO_BLEND{.blendEnable = vk::False, .colorWriteMask = WRITE_RGBA};
+
+/** Color attachment blended with `src * srcFactor + dst * dstFactor`; its alpha is kept. */
+constexpr vk::PipelineColorBlendAttachmentState colorBlend(vk::BlendFactor srcFactor, vk::BlendFactor dstFactor) {
+  return {.blendEnable = vk::True,
+          .srcColorBlendFactor = srcFactor,
+          .dstColorBlendFactor = dstFactor,
+          .colorBlendOp = vk::BlendOp::eAdd,
+          .srcAlphaBlendFactor = vk::BlendFactor::eZero,
+          .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+          .alphaBlendOp = vk::BlendOp::eAdd,
+          .colorWriteMask = WRITE_RGBA};
+}
+
+constexpr vk::DescriptorSetLayoutBinding layoutBinding(uint32_t binding, vk::DescriptorType type,
+                                                       vk::ShaderStageFlags stages, uint32_t count = 1) {
+  return {.binding = binding, .descriptorType = type, .descriptorCount = count, .stageFlags = stages};
+}
+
+} // namespace
+
 void VulkanEngine::createDescriptorSetLayout() {
   auto indexingProperties =
       physicalDevice
@@ -15,78 +46,45 @@ void VulkanEngine::createDescriptorSetLayout() {
 
   const vk::ShaderStageFlags geometryStages =
       vk::ShaderStageFlagBits::eTaskEXT | vk::ShaderStageFlagBits::eMeshEXT | vk::ShaderStageFlagBits::eVertex;
-  std::array<vk::DescriptorSetLayoutBinding, 10> bindings{
-      {{.binding = 0,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 1,
-        .stageFlags = geometryStages},
-       {.binding = 1,
-        .descriptorType = vk::DescriptorType::eUniformBuffer,
-        .descriptorCount = 1,
-        .stageFlags = geometryStages | vk::ShaderStageFlagBits::eFragment},
-       {.binding = 2,
-        .descriptorType = vk::DescriptorType::eSampler,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eFragment},
-       {.binding = 3,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 1,
-        .stageFlags = geometryStages},
-       {.binding = 4, // SmoothHeights: smoothLodVertMain
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eVertex},
-       {.binding = 11,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .descriptorCount = textureDescriptorCapacity,
-        .stageFlags = vk::ShaderStageFlagBits::eFragment},
-       {.binding = 5, // BlockFaces: fragment shaders
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex},
-       {.binding = 6, // QuadClusters, task shader
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eTaskEXT},
-       {.binding = 7, // Hi-Z, task shader
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eTaskEXT},
-       // Resolved opaque depth for the water fog: fragWater only, written in the translucent sets only.
-       {.binding = 8,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eFragment}}};
+  const vk::ShaderStageFlags fragment = vk::ShaderStageFlagBits::eFragment;
+  const vk::ShaderStageFlags task = vk::ShaderStageFlagBits::eTaskEXT;
+  using Type = vk::DescriptorType;
+  constexpr uint32_t textureArrayBinding = 11;
+  const std::array<vk::DescriptorSetLayoutBinding, 10> bindings{{
+      layoutBinding(0, Type::eStorageBuffer, geometryStages),                    // QuadBuffer
+      layoutBinding(1, Type::eUniformBuffer, geometryStages | fragment),         // gpu::SceneUniforms
+      layoutBinding(2, Type::eSampler, fragment),                                // block texture sampler
+      layoutBinding(3, Type::eStorageBuffer, geometryStages),                    // ChunkOffsets
+      layoutBinding(4, Type::eStorageBuffer, vk::ShaderStageFlagBits::eVertex),  // SmoothHeights: smoothLodVertMain
+      layoutBinding(5, Type::eStorageBuffer, fragment | vk::ShaderStageFlagBits::eVertex), // BlockFaces
+      layoutBinding(6, Type::eStorageBuffer, task),                              // QuadClusters
+      layoutBinding(7, Type::eSampledImage, task),                               // Hi-Z
+      layoutBinding(8, Type::eSampledImage, fragment), // resolved opaque depth: fragWater, translucent sets only
+      layoutBinding(textureArrayBinding, Type::eSampledImage, fragment, textureDescriptorCapacity), // bindless
+  }};
 
-  std::array<vk::DescriptorBindingFlags, 10> bindingFlags{};
-  bindingFlags[5] = // binding 11, the bindless texture array
+  // Parallel to `bindings`: only the bindless texture array (last) is variable-sized and updated after bind.
+  std::array<vk::DescriptorBindingFlags, bindings.size()> bindingFlags{};
+  bindingFlags.back() =
       vk::DescriptorBindingFlagBits::eVariableDescriptorCount | vk::DescriptorBindingFlagBits::eUpdateAfterBind;
-  vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{
+  const vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{
       .bindingCount = static_cast<uint32_t>(bindingFlags.size()), .pBindingFlags = bindingFlags.data()};
-  vk::DescriptorSetLayoutCreateInfo layoutInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
-                                               .pBindings = bindings.data()};
-  layoutInfo.pNext = &bindingFlagsInfo;
-  layoutInfo.flags = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
+  const vk::DescriptorSetLayoutCreateInfo layoutInfo{
+      .pNext = &bindingFlagsInfo,
+      .flags = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool,
+      .bindingCount = static_cast<uint32_t>(bindings.size()),
+      .pBindings = bindings.data()};
   descriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
 }
 
 void VulkanEngine::createTaaDescriptorSetLayout() {
-  const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{{.binding = 0,
-                                                                 .descriptorType = vk::DescriptorType::eSampledImage,
-                                                                 .descriptorCount = 1,
-                                                                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
-                                                                {.binding = 1,
-                                                                 .descriptorType = vk::DescriptorType::eSampledImage,
-                                                                 .descriptorCount = 1,
-                                                                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
-                                                                {.binding = 2,
-                                                                 .descriptorType = vk::DescriptorType::eSampledImage,
-                                                                 .descriptorCount = 1,
-                                                                 .stageFlags = vk::ShaderStageFlagBits::eFragment},
-                                                                {.binding = 3,
-                                                                 .descriptorType = vk::DescriptorType::eSampler,
-                                                                 .descriptorCount = 1,
-                                                                 .stageFlags = vk::ShaderStageFlagBits::eFragment}}};
+  const vk::ShaderStageFlags fragment = vk::ShaderStageFlagBits::eFragment;
+  const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+      layoutBinding(0, vk::DescriptorType::eSampledImage, fragment), // scene color
+      layoutBinding(1, vk::DescriptorType::eSampledImage, fragment), // history
+      layoutBinding(2, vk::DescriptorType::eSampledImage, fragment), // motion
+      layoutBinding(3, vk::DescriptorType::eSampler, fragment),
+  }};
   taaDescriptorSetLayout = vk::raii::DescriptorSetLayout(
       device, vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
                                                 .pBindings = bindings.data()});
@@ -156,12 +154,7 @@ void VulkanEngine::createGraphicsPipeline() {
                                                        .depthCompareOp = vk::CompareOp::eGreater, // reverse-Z
                                                        .depthBoundsTestEnable = vk::False,
                                                        .stencilTestEnable = vk::False};
-  vk::PipelineColorBlendAttachmentState colorBlendAttachment{
-      .blendEnable = vk::False,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
-  const std::array<vk::PipelineColorBlendAttachmentState, 2> colorBlendAttachments{colorBlendAttachment,
-                                                                                   colorBlendAttachment};
+  const std::array<vk::PipelineColorBlendAttachmentState, 2> colorBlendAttachments{NO_BLEND, NO_BLEND};
   vk::PipelineColorBlendStateCreateInfo colorBlending{.logicOpEnable = vk::False,
                                                       .logicOp = vk::LogicOp::eCopy,
                                                       .attachmentCount =
@@ -170,13 +163,13 @@ void VulkanEngine::createGraphicsPipeline() {
 
   // Cull mode is dynamic so the LOD freeze (G) can turn off hardware backface culling and leave it to the frozen
   // view's shader-side culling.
-  std::vector<vk::DynamicState> dynamicStates = {vk::DynamicState::eViewport, vk::DynamicState::eScissor,
-                                                 vk::DynamicState::eCullMode};
-  vk::PipelineDynamicStateCreateInfo dynamicState{.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
-                                                  .pDynamicStates = dynamicStates.data()};
+  const std::array<vk::DynamicState, 3> dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor,
+                                                      vk::DynamicState::eCullMode};
+  const vk::PipelineDynamicStateCreateInfo dynamicState{
+      .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data()};
 
   const vk::PushConstantRange geometryPushRange{
-      .stageFlags = GEOMETRY_PUSH_STAGES, .offset = 0, .size = sizeof(GeometryPushConstants)};
+      .stageFlags = GEOMETRY_PUSH_STAGES, .offset = 0, .size = sizeof(gpu::GeometryPushConstants)};
   vk::PipelineLayoutCreateInfo pipelineLayoutInfo{.setLayoutCount = 1,
                                                   .pSetLayouts = &*descriptorSetLayout,
                                                   .pushConstantRangeCount = 1,
@@ -239,21 +232,13 @@ void VulkanEngine::createGraphicsPipeline() {
   // Water: blended over the terrain, keeping its depth and motion.
   rasterizer.cullMode = vk::CullModeFlagBits::eNone;
   depthStencil.depthWriteEnable = vk::False;
-  const vk::PipelineColorBlendAttachmentState waterColorBlend{
-      .blendEnable = vk::True,
-      .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
-      .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
-      .colorBlendOp = vk::BlendOp::eAdd,
-      .srcAlphaBlendFactor = vk::BlendFactor::eZero,
-      .dstAlphaBlendFactor = vk::BlendFactor::eOne,
-      .alphaBlendOp = vk::BlendOp::eAdd,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
   const vk::PipelineColorBlendAttachmentState waterMotionBlend{.blendEnable = vk::False, .colorWriteMask = {}};
-  const std::array<vk::PipelineColorBlendAttachmentState, 2> waterBlendAttachments{waterColorBlend, waterMotionBlend};
+  const std::array<vk::PipelineColorBlendAttachmentState, 2> waterBlendAttachments{
+      colorBlend(vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha), waterMotionBlend};
   colorBlending.pAttachments = waterBlendAttachments.data();
   shaderStages[2].pName = "fragWater";
-  waterPipeline = vk::raii::Pipeline(device, pipelineCache, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
+  waterPipeline =
+      vk::raii::Pipeline(device, pipelineCache, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
 }
 
 void VulkanEngine::createTaaPipeline() {
@@ -261,29 +246,26 @@ void VulkanEngine::createTaaPipeline() {
   const std::array<vk::PipelineShaderStageCreateInfo, 2> shaderStages{
       {{.stage = vk::ShaderStageFlagBits::eVertex, .module = shaderModule, .pName = "taaVertexMain"},
        {.stage = vk::ShaderStageFlagBits::eFragment, .module = shaderModule, .pName = "taaFragmentMain"}}};
-  vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
-  vk::PipelineInputAssemblyStateCreateInfo inputAssembly{.topology = vk::PrimitiveTopology::eTriangleList};
-  vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1, .scissorCount = 1};
-  vk::PipelineRasterizationStateCreateInfo rasterizer{.polygonMode = vk::PolygonMode::eFill,
-                                                      .cullMode = vk::CullModeFlagBits::eNone,
-                                                      .frontFace = vk::FrontFace::eCounterClockwise,
-                                                      .lineWidth = 1.0f};
-  vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = vk::SampleCountFlagBits::e1};
-  vk::PipelineColorBlendAttachmentState colorBlendAttachment{
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
-  const std::array<vk::PipelineColorBlendAttachmentState, 2> blendAttachments{colorBlendAttachment,
-                                                                              colorBlendAttachment};
-  vk::PipelineColorBlendStateCreateInfo colorBlending{.logicOp = vk::LogicOp::eCopy,
-                                                      .attachmentCount =
-                                                          static_cast<uint32_t>(blendAttachments.size()),
-                                                      .pAttachments = blendAttachments.data()};
-  const std::array<vk::DynamicState, 2> dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
-  vk::PipelineDynamicStateCreateInfo dynamicState{.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
-                                                  .pDynamicStates = dynamicStates.data()};
+  const vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
+  const vk::PipelineInputAssemblyStateCreateInfo inputAssembly{.topology = vk::PrimitiveTopology::eTriangleList};
+  const vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1, .scissorCount = 1};
+  const vk::PipelineRasterizationStateCreateInfo rasterizer{.polygonMode = vk::PolygonMode::eFill,
+                                                            .cullMode = vk::CullModeFlagBits::eNone,
+                                                            .frontFace = vk::FrontFace::eCounterClockwise,
+                                                            .lineWidth = 1.0f};
+  const vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = vk::SampleCountFlagBits::e1};
+  // Swapchain image and next history image.
+  const std::array<vk::PipelineColorBlendAttachmentState, 2> blendAttachments{NO_BLEND, NO_BLEND};
+  const vk::PipelineColorBlendStateCreateInfo colorBlending{
+      .logicOp = vk::LogicOp::eCopy,
+      .attachmentCount = static_cast<uint32_t>(blendAttachments.size()),
+      .pAttachments = blendAttachments.data()};
+  const vk::PipelineDynamicStateCreateInfo dynamicState{
+      .dynamicStateCount = static_cast<uint32_t>(VIEWPORT_SCISSOR_STATES.size()),
+      .pDynamicStates = VIEWPORT_SCISSOR_STATES.data()};
   const vk::DescriptorSetLayout taaSetLayout = taaDescriptorSetLayout;
   const vk::PushConstantRange pushConstantRange{
-      .stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0, .size = sizeof(TaaParams)};
+      .stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0, .size = sizeof(gpu::TaaParams)};
   taaPipelineLayout =
       vk::raii::PipelineLayout(device, vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
                                                                     .pSetLayouts = &taaSetLayout,
@@ -305,7 +287,8 @@ void VulkanEngine::createTaaPipeline() {
        .renderPass = nullptr},
       {.colorAttachmentCount = static_cast<uint32_t>(colorFormats.size()),
        .pColorAttachmentFormats = colorFormats.data()}};
-  taaPipeline = vk::raii::Pipeline(device, pipelineCache, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
+  taaPipeline =
+      vk::raii::Pipeline(device, pipelineCache, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
 }
 
 void VulkanEngine::createOverlayPipeline() {
@@ -313,7 +296,7 @@ void VulkanEngine::createOverlayPipeline() {
   const vk::PushConstantRange pushConstantRange{.stageFlags = vk::ShaderStageFlagBits::eVertex |
                                                               vk::ShaderStageFlagBits::eFragment,
                                                 .offset = 0,
-                                                .size = sizeof(OverlayParams)};
+                                                .size = sizeof(gpu::OverlayParams)};
   const vk::DescriptorSetLayout setLayout = descriptorSetLayout;
   overlayPipelineLayout =
       vk::raii::PipelineLayout(device, vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
@@ -340,7 +323,6 @@ void VulkanEngine::createOverlayPipeline() {
       .pVertexAttributeDescriptions = guiAttributes.data()};
   guiPipeline = createOverlayStylePipeline(guiModule, "guiVertexMain", "guiFragmentMain", vk::BlendFactor::eSrcAlpha,
                                            vk::BlendFactor::eOneMinusSrcAlpha, &guiVertexInput);
-  createOutlinePipeline();
 }
 
 void VulkanEngine::createOutlinePipeline() {
@@ -356,31 +338,19 @@ void VulkanEngine::createOutlinePipeline() {
   const vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = RENDER_SAMPLE_COUNT};
   const vk::PipelineDepthStencilStateCreateInfo depthStencil{
       .depthTestEnable = vk::True, .depthWriteEnable = vk::False, .depthCompareOp = vk::CompareOp::eGreaterOrEqual};
-  const vk::PipelineColorBlendAttachmentState blendAttachment{
-      .blendEnable = vk::True,
-      .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
-      .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
-      .colorBlendOp = vk::BlendOp::eAdd,
-      .srcAlphaBlendFactor = vk::BlendFactor::eZero,
-      .dstAlphaBlendFactor = vk::BlendFactor::eOne,
-      .alphaBlendOp = vk::BlendOp::eAdd,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
   // Motion is overwritten: the outline lies on the surface it covers, so their motion matches anyway.
-  const vk::PipelineColorBlendAttachmentState motionAttachment{
-      .blendEnable = vk::False,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
-  const std::array<vk::PipelineColorBlendAttachmentState, 2> blendAttachments{blendAttachment, motionAttachment};
+  const vk::PipelineColorBlendAttachmentState motionAttachment = NO_BLEND;
+  const std::array<vk::PipelineColorBlendAttachmentState, 2> blendAttachments{
+      colorBlend(vk::BlendFactor::eSrcAlpha, vk::BlendFactor::eOneMinusSrcAlpha), motionAttachment};
   const vk::PipelineColorBlendStateCreateInfo colorBlending{
       .attachmentCount = static_cast<uint32_t>(blendAttachments.size()), .pAttachments = blendAttachments.data()};
-  const std::array<vk::DynamicState, 2> dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
   const vk::PipelineDynamicStateCreateInfo dynamicState{
-      .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data()};
+      .dynamicStateCount = static_cast<uint32_t>(VIEWPORT_SCISSOR_STATES.size()),
+      .pDynamicStates = VIEWPORT_SCISSOR_STATES.data()};
   const vk::PushConstantRange pushConstantRange{
       .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
       .offset = 0,
-      .size = sizeof(OutlineParams)};
+      .size = sizeof(gpu::OutlineParams)};
   outlinePipelineLayout =
       vk::raii::PipelineLayout(device, vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
                                                                     .pSetLayouts = &*descriptorSetLayout,
@@ -411,17 +381,8 @@ void VulkanEngine::createOutlinePipeline() {
   const std::array<vk::PipelineShaderStageCreateInfo, 2> crackStages{
       {{.stage = vk::ShaderStageFlagBits::eVertex, .module = shaderModule, .pName = "crackVertexMain"},
        {.stage = vk::ShaderStageFlagBits::eFragment, .module = shaderModule, .pName = "crackFragmentMain"}}};
-  const vk::PipelineColorBlendAttachmentState crackBlend{
-      .blendEnable = vk::True,
-      .srcColorBlendFactor = vk::BlendFactor::eDstColor,
-      .dstColorBlendFactor = vk::BlendFactor::eSrcColor,
-      .colorBlendOp = vk::BlendOp::eAdd,
-      .srcAlphaBlendFactor = vk::BlendFactor::eZero,
-      .dstAlphaBlendFactor = vk::BlendFactor::eOne,
-      .alphaBlendOp = vk::BlendOp::eAdd,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
-  const std::array<vk::PipelineColorBlendAttachmentState, 2> crackBlends{crackBlend, motionAttachment};
+  const std::array<vk::PipelineColorBlendAttachmentState, 2> crackBlends{
+      colorBlend(vk::BlendFactor::eDstColor, vk::BlendFactor::eSrcColor), motionAttachment};
   const vk::PipelineColorBlendStateCreateInfo crackColorBlending{
       .attachmentCount = static_cast<uint32_t>(crackBlends.size()), .pAttachments = crackBlends.data()};
   auto &crackInfo = pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>();
@@ -429,22 +390,24 @@ void VulkanEngine::createOutlinePipeline() {
   crackInfo.pColorBlendState = &crackColorBlending;
   crackPipeline = vk::raii::Pipeline(device, pipelineCache, crackInfo);
 
-  // Item entities: opaque cubes in the opaque pass, depth written, one ItemInstance per instance.
+  // Item entities: opaque cubes in the opaque pass, depth written, one gpu::ItemInstance per instance.
   vk::raii::ShaderModule itemModule = createShaderModule(readFile("shaders/item_entity.spv"));
   const std::array<vk::PipelineShaderStageCreateInfo, 2> itemStages{
       {{.stage = vk::ShaderStageFlagBits::eVertex, .module = itemModule, .pName = "itemVertexMain"},
        {.stage = vk::ShaderStageFlagBits::eFragment, .module = itemModule, .pName = "itemFragmentMain"}}};
   const vk::VertexInputBindingDescription itemBinding{
-      .binding = 0, .stride = sizeof(ItemInstance), .inputRate = vk::VertexInputRate::eInstance};
+      .binding = 0, .stride = sizeof(gpu::ItemInstance), .inputRate = vk::VertexInputRate::eInstance};
+  const auto itemAttribute = [](uint32_t location, vk::Format format, uint32_t offset) {
+    return vk::VertexInputAttributeDescription{.location = location, .binding = 0, .format = format, .offset = offset};
+  };
+  const vk::Format vec4 = vk::Format::eR32G32B32A32Sfloat;
   const std::array<vk::VertexInputAttributeDescription, 6> itemAttributes{
-      {{.location = 0, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat, .offset = offsetof(ItemInstance, center)},
-       {.location = 1, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
-        .offset = offsetof(ItemInstance, previousCenter)},
-       {.location = 2, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat, .offset = offsetof(ItemInstance, rotation)},
-       {.location = 3, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
-        .offset = offsetof(ItemInstance, previousRotation)},
-       {.location = 4, .binding = 0, .format = vk::Format::eR32G32B32A32Uint, .offset = offsetof(ItemInstance, faces)},
-       {.location = 5, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat, .offset = offsetof(ItemInstance, extra)}}};
+      itemAttribute(0, vec4, offsetof(gpu::ItemInstance, center)),
+      itemAttribute(1, vec4, offsetof(gpu::ItemInstance, previousCenter)),
+      itemAttribute(2, vec4, offsetof(gpu::ItemInstance, rotation)),
+      itemAttribute(3, vec4, offsetof(gpu::ItemInstance, previousRotation)),
+      itemAttribute(4, vk::Format::eR32G32B32A32Uint, offsetof(gpu::ItemInstance, faces)),
+      itemAttribute(5, vec4, offsetof(gpu::ItemInstance, extra))};
   const vk::PipelineVertexInputStateCreateInfo itemVertexInput{
       .vertexBindingDescriptionCount = 1,
       .pVertexBindingDescriptions = &itemBinding,
@@ -452,11 +415,7 @@ void VulkanEngine::createOutlinePipeline() {
       .pVertexAttributeDescriptions = itemAttributes.data()};
   const vk::PipelineDepthStencilStateCreateInfo itemDepth{
       .depthTestEnable = vk::True, .depthWriteEnable = vk::True, .depthCompareOp = vk::CompareOp::eGreaterOrEqual};
-  const vk::PipelineColorBlendAttachmentState opaqueAttachment{
-      .blendEnable = vk::False,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
-  const std::array<vk::PipelineColorBlendAttachmentState, 2> itemBlends{opaqueAttachment, motionAttachment};
+  const std::array<vk::PipelineColorBlendAttachmentState, 2> itemBlends{NO_BLEND, motionAttachment};
   const vk::PipelineColorBlendStateCreateInfo itemColorBlending{
       .attachmentCount = static_cast<uint32_t>(itemBlends.size()), .pAttachments = itemBlends.data()};
   auto &itemInfo = pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>();
@@ -467,10 +426,11 @@ void VulkanEngine::createOutlinePipeline() {
   itemEntityPipeline = vk::raii::Pipeline(device, pipelineCache, itemInfo);
 }
 
-vk::raii::Pipeline VulkanEngine::createOverlayStylePipeline(const vk::raii::ShaderModule &shaderModule, const char *vertexEntry,
-                                              const char *fragmentEntry, vk::BlendFactor srcColorFactor,
-                                              vk::BlendFactor dstColorFactor,
-                                              const vk::PipelineVertexInputStateCreateInfo *vertexInput) {
+vk::raii::Pipeline VulkanEngine::createOverlayStylePipeline(const vk::raii::ShaderModule &shaderModule,
+                                                            const char *vertexEntry, const char *fragmentEntry,
+                                                            vk::BlendFactor srcColorFactor,
+                                                            vk::BlendFactor dstColorFactor,
+                                                            const vk::PipelineVertexInputStateCreateInfo *vertexInput) {
   const std::array<vk::PipelineShaderStageCreateInfo, 2> shaderStages{
       {{.stage = vk::ShaderStageFlagBits::eVertex, .module = shaderModule, .pName = vertexEntry},
        {.stage = vk::ShaderStageFlagBits::eFragment, .module = shaderModule, .pName = fragmentEntry}}};
@@ -480,20 +440,11 @@ vk::raii::Pipeline VulkanEngine::createOverlayStylePipeline(const vk::raii::Shad
   const vk::PipelineRasterizationStateCreateInfo rasterizer{
       .polygonMode = vk::PolygonMode::eFill, .cullMode = vk::CullModeFlagBits::eNone, .lineWidth = 1.0f};
   const vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = vk::SampleCountFlagBits::e1};
-  const vk::PipelineColorBlendAttachmentState blendAttachment{
-      .blendEnable = vk::True,
-      .srcColorBlendFactor = srcColorFactor,
-      .dstColorBlendFactor = dstColorFactor,
-      .colorBlendOp = vk::BlendOp::eAdd,
-      .srcAlphaBlendFactor = vk::BlendFactor::eZero,
-      .dstAlphaBlendFactor = vk::BlendFactor::eOne,
-      .alphaBlendOp = vk::BlendOp::eAdd,
-      .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+  const vk::PipelineColorBlendAttachmentState blendAttachment = colorBlend(srcColorFactor, dstColorFactor);
   const vk::PipelineColorBlendStateCreateInfo colorBlending{.attachmentCount = 1, .pAttachments = &blendAttachment};
-  const std::array<vk::DynamicState, 2> dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
   const vk::PipelineDynamicStateCreateInfo dynamicState{
-      .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data()};
+      .dynamicStateCount = static_cast<uint32_t>(VIEWPORT_SCISSOR_STATES.size()),
+      .pDynamicStates = VIEWPORT_SCISSOR_STATES.data()};
   const vk::Format colorFormat = swapChainSurfaceFormat.format;
   vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> pipelineCreateInfoChain = {
       {.stageCount = static_cast<uint32_t>(shaderStages.size()),
@@ -512,32 +463,29 @@ vk::raii::Pipeline VulkanEngine::createOverlayStylePipeline(const vk::raii::Shad
 }
 
 void VulkanEngine::createHzbPipelines() {
-  std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
-      {{.binding = 0,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eCompute},
-       {.binding = 1, // one storage view per mip; unused slots repeat the last mip
-        .descriptorType = vk::DescriptorType::eStorageImage,
-        .descriptorCount = MAX_HZB_MIPS,
-        .stageFlags = vk::ShaderStageFlagBits::eCompute}}};
+  const vk::ShaderStageFlags compute = vk::ShaderStageFlagBits::eCompute;
+  const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
+      layoutBinding(0, vk::DescriptorType::eSampledImage, compute), // resolved depth
+      // One storage view per mip; unused slots repeat the last mip.
+      layoutBinding(1, vk::DescriptorType::eStorageImage, compute, gpu::MAX_HZB_MIPS),
+  }};
   hzbSetLayout = vk::raii::DescriptorSetLayout(
       device, vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
                                                 .pBindings = bindings.data()});
   const vk::PushConstantRange pushRange{
-      .stageFlags = vk::ShaderStageFlagBits::eCompute, .offset = 0, .size = sizeof(HzbPushParams)};
+      .stageFlags = vk::ShaderStageFlagBits::eCompute, .offset = 0, .size = sizeof(gpu::HzbParams)};
   const vk::DescriptorSetLayout setLayout = hzbSetLayout;
   hzbPipelineLayout =
       vk::raii::PipelineLayout(device, vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
                                                                     .pSetLayouts = &setLayout,
                                                                     .pushConstantRangeCount = 1,
                                                                     .pPushConstantRanges = &pushRange});
-  vk::raii::ShaderModule module = createShaderModule(readFile("shaders/hzb.spv"));
+  const vk::raii::ShaderModule hzbModule = createShaderModule(readFile("shaders/hzb.spv"));
   auto createHzbPipeline = [&](const char *entry) {
     return vk::raii::Pipeline(
         device, pipelineCache,
         vk::ComputePipelineCreateInfo{
-            .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = entry},
+            .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = hzbModule, .pName = entry},
             .layout = hzbPipelineLayout});
   };
   hzbBuildLowPipeline = createHzbPipeline("hzbBuildLow");
@@ -547,31 +495,28 @@ void VulkanEngine::createHzbPipelines() {
 void VulkanEngine::createChunkComputeLayout() {
   std::array<vk::DescriptorSetLayoutBinding, CHUNK_COMPUTE_BINDINGS> bindings{};
   for (uint32_t binding = 0; binding < bindings.size(); ++binding) {
-    bindings[binding] = {.binding = binding,
-                         .descriptorType = vk::DescriptorType::eStorageBuffer,
-                         .descriptorCount = 1,
-                         .stageFlags = vk::ShaderStageFlagBits::eCompute};
+    bindings[binding] =
+        layoutBinding(binding, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute);
   }
   chunkComputeDescriptorSetLayout = vk::raii::DescriptorSetLayout(
       device, vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
                                                 .pBindings = bindings.data()});
 
   const vk::PushConstantRange pushConstantRange{
-      .stageFlags = vk::ShaderStageFlagBits::eCompute, .offset = 0, .size = sizeof(ChunkComputeParams)};
+      .stageFlags = vk::ShaderStageFlagBits::eCompute, .offset = 0, .size = sizeof(gpu::ChunkComputeParams)};
   const vk::DescriptorSetLayout computeSetLayout = chunkComputeDescriptorSetLayout;
   chunkComputePipelineLayout =
       vk::raii::PipelineLayout(device, vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
                                                                     .pSetLayouts = &computeSetLayout,
                                                                     .pushConstantRangeCount = 1,
                                                                     .pPushConstantRanges = &pushConstantRange});
-  createHzbPipelines();
 }
 
 void VulkanEngine::createChunkComputePipelines(worldgen::WorldType type) {
   vk::raii::ShaderModule shaderModule = createShaderModule(readFile(
       type == worldgen::WorldType::Minecraft ? "shaders/chunk_compute_mc.spv" : "shaders/chunk_compute.spv"));
   auto createComputePipeline = [&](const char *entryPoint) {
-    vk::PipelineShaderStageCreateInfo stage{
+    const vk::PipelineShaderStageCreateInfo stage{
         .stage = vk::ShaderStageFlagBits::eCompute, .module = shaderModule, .pName = entryPoint};
     return vk::raii::Pipeline(device, pipelineCache,
                               vk::ComputePipelineCreateInfo{.stage = stage, .layout = chunkComputePipelineLayout});
@@ -592,43 +537,48 @@ void VulkanEngine::createChunkComputePipelines(worldgen::WorldType type) {
 }
 
 void VulkanEngine::createDescriptorPool() {
-  std::array<vk::DescriptorPoolSize, 4> poolSize{
-      {{.type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 53u * MAX_FRAMES_IN_FLIGHT},
-       {.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = 2u * MAX_FRAMES_IN_FLIGHT},
-       {.type = vk::DescriptorType::eSampledImage,
-        // Per scene set: the textures, Hi-Z and the opaque depth; then the TAA sets' three images.
-        .descriptorCount =
-            SCENE_SET_KINDS * MAX_FRAMES_IN_FLIGHT * (static_cast<uint32_t>(textureImageViews.size()) + 2u) +
-            3u * MAX_FRAMES_IN_FLIGHT},
-       {.type = vk::DescriptorType::eSampler, .descriptorCount = SCENE_SET_KINDS * MAX_FRAMES_IN_FLIGHT}}};
-  vk::DescriptorPoolCreateInfo poolInfo{.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet |
-                                                 vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind,
-                                        .maxSets = (SCENE_SET_KINDS + 2u) * MAX_FRAMES_IN_FLIGHT,
-                                        .poolSizeCount = static_cast<uint32_t>(poolSize.size()),
-                                        .pPoolSizes = poolSize.data()};
+  // Per frame in flight: SCENE_SET_KINDS scene sets, a chunk compute set and a TAA set.
+  constexpr uint32_t sceneStorageBuffers = 5u; // bindings 0, 3, 4, 5, 6
+  constexpr uint32_t taaSampledImages = 3u;
+  const auto textureCount = static_cast<uint32_t>(textureImageViews.size());
+  const std::array<vk::DescriptorPoolSize, 4> poolSizes{{
+      {.type = vk::DescriptorType::eStorageBuffer,
+       .descriptorCount = (SCENE_SET_KINDS * sceneStorageBuffers + CHUNK_COMPUTE_BINDINGS) * MAX_FRAMES_IN_FLIGHT},
+      {.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = SCENE_SET_KINDS * MAX_FRAMES_IN_FLIGHT},
+      // Scene sets: the textures, Hi-Z and the opaque depth.
+      {.type = vk::DescriptorType::eSampledImage,
+       .descriptorCount = (SCENE_SET_KINDS * (textureCount + 2u) + taaSampledImages) * MAX_FRAMES_IN_FLIGHT},
+      {.type = vk::DescriptorType::eSampler, .descriptorCount = (SCENE_SET_KINDS + 1u) * MAX_FRAMES_IN_FLIGHT},
+  }};
+  const vk::DescriptorPoolCreateInfo poolInfo{.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet |
+                                                       vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind,
+                                              .maxSets = (SCENE_SET_KINDS + 2u) * MAX_FRAMES_IN_FLIGHT,
+                                              .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+                                              .pPoolSizes = poolSizes.data()};
   descriptorPool = vk::raii::DescriptorPool(device, poolInfo);
 }
 
+std::array<std::vector<vk::raii::DescriptorSet> *, VulkanEngine::SCENE_SET_KINDS>
+VulkanEngine::sceneDescriptorSetsByKind() {
+  return {&descriptorSets, &cpuDescriptorSets, &cpuTranslucentDescriptorSets, &gpuTranslucentDescriptorSets};
+}
+
 void VulkanEngine::createDescriptorSets() {
-  std::vector<vk::DescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, descriptorSetLayout);
-  std::vector<uint32_t> textureDescriptorCounts(MAX_FRAMES_IN_FLIGHT,
-                                                static_cast<uint32_t>(textureImageViews.size()));
-  vk::DescriptorSetVariableDescriptorCountAllocateInfo variableCountInfo{
+  createSceneDescriptorSets();
+  createChunkComputeDescriptorSets();
+}
+
+void VulkanEngine::createSceneDescriptorSets() {
+  const auto textureCount = static_cast<uint32_t>(textureImageViews.size());
+  const std::vector<vk::DescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, descriptorSetLayout);
+  const std::vector<uint32_t> textureDescriptorCounts(MAX_FRAMES_IN_FLIGHT, textureCount);
+  const vk::DescriptorSetVariableDescriptorCountAllocateInfo variableCountInfo{
       .descriptorSetCount = static_cast<uint32_t>(textureDescriptorCounts.size()),
       .pDescriptorCounts = textureDescriptorCounts.data()};
-  vk::DescriptorSetAllocateInfo allocInfo{.descriptorPool = descriptorPool,
-                                          .descriptorSetCount = static_cast<uint32_t>(layouts.size()),
-                                          .pSetLayouts = layouts.data()};
-  allocInfo.pNext = &variableCountInfo;
-
-  descriptorSets.clear();
-  descriptorSets = device.allocateDescriptorSets(allocInfo);
-  cpuDescriptorSets.clear();
-  cpuDescriptorSets = device.allocateDescriptorSets(allocInfo);
-  cpuTranslucentDescriptorSets.clear();
-  cpuTranslucentDescriptorSets = device.allocateDescriptorSets(allocInfo);
-  gpuTranslucentDescriptorSets.clear();
-  gpuTranslucentDescriptorSets = device.allocateDescriptorSets(allocInfo);
+  const vk::DescriptorSetAllocateInfo allocInfo{.pNext = &variableCountInfo,
+                                                .descriptorPool = descriptorPool,
+                                                .descriptorSetCount = static_cast<uint32_t>(layouts.size()),
+                                                .pSetLayouts = layouts.data()};
 
   std::vector<vk::DescriptorImageInfo> textureImageInfos;
   textureImageInfos.reserve(textureImageViews.size());
@@ -636,111 +586,96 @@ void VulkanEngine::createDescriptorSets() {
     textureImageInfos.push_back(
         {.sampler = nullptr, .imageView = imageView, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal});
   }
+  const vk::DescriptorImageInfo samplerInfo{
+      .sampler = textureSampler, .imageView = nullptr, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+  const vk::DescriptorBufferInfo blockFaceBufferInfo{.buffer = blockFaceBuffer, .offset = 0, .range = vk::WholeSize};
+  const vk::DescriptorBufferInfo smoothHeightBufferInfo{
+      .buffer = smoothHeightBuffer, .offset = 0, .range = vk::WholeSize};
 
-  for (size_t setIndex = 0; setIndex < SCENE_SET_KINDS * MAX_FRAMES_IN_FLIGHT; setIndex++) {
-    const size_t i = setIndex % MAX_FRAMES_IN_FLIGHT;
-    // Kinds: 0 GPU clipmap, 1 CPU chunks, 2 CPU translucent, 3 GPU translucent (translucent: binding 6 differs).
-    const size_t kind = setIndex / MAX_FRAMES_IN_FLIGHT;
-    const bool cpuSet = kind == 1u || kind == 2u;
-    const bool translucentSet = kind >= 2u;
-    const vk::DescriptorSet set = kind == 0u   ? *descriptorSets[i]
-                                  : kind == 1u ? *cpuDescriptorSets[i]
-                                  : kind == 2u ? *cpuTranslucentDescriptorSets[i]
-                                               : *gpuTranslucentDescriptorSets[i];
-    vk::DescriptorBufferInfo uniformBufferInfo{
-        .buffer = uniformBuffers[i], .offset = 0, .range = sizeof(UniformBufferObject)};
-    vk::DescriptorBufferInfo quadBufferInfo{.buffer = cpuSet ? *cpuQuadBuffer : *quadBuffer,
-                                            .offset = 0,
-                                            .range = sizeof(uint64_t) * (cpuSet ? CPU_MAX_QUADS : MAX_QUAD_COUNT)};
-    vk::DescriptorBufferInfo chunkOffsetBufferInfo{.buffer = cpuSet ? *cpuChunkOffsetBuffer : *chunkOffsetBuffer,
-                                                   .offset = 0,
-                                                   .range =
-                                                       sizeof(uint64_t) * (cpuSet ? CPU_MAX_QUADS : MAX_QUAD_COUNT)};
-    vk::DescriptorImageInfo samplerInfo{
-        .sampler = textureSampler, .imageView = nullptr, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+  const auto setsByKind = sceneDescriptorSetsByKind();
+  for (size_t kind = 0; kind < SCENE_SET_KINDS; ++kind) {
+    std::vector<vk::raii::DescriptorSet> &sets = *setsByKind[kind];
+    sets.clear();
+    sets = device.allocateDescriptorSets(allocInfo);
 
-    vk::DescriptorBufferInfo blockFaceBufferInfo{.buffer = blockFaceBuffer, .offset = 0, .range = vk::WholeSize};
-    vk::DescriptorBufferInfo smoothHeightBufferInfo{.buffer = smoothHeightBuffer, .offset = 0, .range = vk::WholeSize};
-    vk::DescriptorBufferInfo clusterBufferInfo{
+    // The CPU-meshed chunks have their own quad buffers; the translucent sets draw the ocean clusters.
+    const bool cpuSet = setsByKind[kind] == &cpuDescriptorSets || setsByKind[kind] == &cpuTranslucentDescriptorSets;
+    const bool translucentSet =
+        setsByKind[kind] == &cpuTranslucentDescriptorSets || setsByKind[kind] == &gpuTranslucentDescriptorSets;
+    const vk::DeviceSize quadBytes = cpuSet ? sizeof(uint64_t) * CPU_MAX_QUADS : QUAD_BUFFER_BYTES;
+    const vk::DescriptorBufferInfo quadBufferInfo{
+        .buffer = cpuSet ? *cpuQuadBuffer : *quadBuffer, .offset = 0, .range = quadBytes};
+    const vk::DescriptorBufferInfo chunkOffsetBufferInfo{
+        .buffer = cpuSet ? *cpuChunkOffsetBuffer : *chunkOffsetBuffer, .offset = 0, .range = quadBytes};
+    const vk::DescriptorBufferInfo clusterBufferInfo{
         .buffer = cpuSet ? (translucentSet ? *cpuTranslucentClusterBuffer : *cpuClusterBuffer)
                          : (translucentSet ? *waterClusterBuffer : *quadClusterBuffer),
         .offset = 0,
         .range = vk::WholeSize};
-    std::array<vk::WriteDescriptorSet, 8> descriptorWrites{{
-        {.dstSet = set,
-         .dstBinding = 0,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &quadBufferInfo},
-        {.dstSet = set,
-         .dstBinding = 1,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eUniformBuffer,
-         .pBufferInfo = &uniformBufferInfo},
-        {.dstSet = set,
-         .dstBinding = 2,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eSampler,
-         .pImageInfo = &samplerInfo},
-        {.dstSet = set,
-         .dstBinding = 3,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &chunkOffsetBufferInfo},
-        {.dstSet = set,
-         .dstBinding = 11,
-         .dstArrayElement = 0,
-         .descriptorCount = static_cast<uint32_t>(textureImageInfos.size()),
-         .descriptorType = vk::DescriptorType::eSampledImage,
-         .pImageInfo = textureImageInfos.data()},
-        {.dstSet = set,
-         .dstBinding = 5,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &blockFaceBufferInfo},
-        {.dstSet = set,
-         .dstBinding = 4,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &smoothHeightBufferInfo},
-        {.dstSet = set,
-         .dstBinding = 6,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &clusterBufferInfo},
-    }};
-    // Binding 7 (Hi-Z) is written by createHzbResources, on every swapchain rebuild.
-    device.updateDescriptorSets(descriptorWrites, {});
-  }
 
-  std::vector<vk::DescriptorSetLayout> computeLayouts(MAX_FRAMES_IN_FLIGHT, chunkComputeDescriptorSetLayout);
+    for (size_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+      const vk::DescriptorSet set = sets[frame];
+      const vk::DescriptorBufferInfo uniformBufferInfo{
+          .buffer = uniformBuffers[frame], .offset = 0, .range = sizeof(gpu::SceneUniforms)};
+      const auto storageWrite = [set](uint32_t binding, const vk::DescriptorBufferInfo &info) {
+        return vk::WriteDescriptorSet{.dstSet = set,
+                                      .dstBinding = binding,
+                                      .descriptorCount = 1,
+                                      .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                      .pBufferInfo = &info};
+      };
+      const std::array<vk::WriteDescriptorSet, 8> writes{{
+          storageWrite(0, quadBufferInfo),
+          {.dstSet = set,
+           .dstBinding = 1,
+           .descriptorCount = 1,
+           .descriptorType = vk::DescriptorType::eUniformBuffer,
+           .pBufferInfo = &uniformBufferInfo},
+          {.dstSet = set,
+           .dstBinding = 2,
+           .descriptorCount = 1,
+           .descriptorType = vk::DescriptorType::eSampler,
+           .pImageInfo = &samplerInfo},
+          storageWrite(3, chunkOffsetBufferInfo),
+          storageWrite(4, smoothHeightBufferInfo),
+          storageWrite(5, blockFaceBufferInfo),
+          storageWrite(6, clusterBufferInfo),
+          {.dstSet = set,
+           .dstBinding = 11,
+           .descriptorCount = textureCount,
+           .descriptorType = vk::DescriptorType::eSampledImage,
+           .pImageInfo = textureImageInfos.data()},
+      }};
+      // Binding 7 (Hi-Z) is written by createHzbResources and binding 8 (translucent sets) by
+      // createTaaDescriptorSets, on every swapchain rebuild.
+      device.updateDescriptorSets(writes, {});
+    }
+  }
+}
+
+void VulkanEngine::createChunkComputeDescriptorSets() {
+  const std::vector<vk::DescriptorSetLayout> computeLayouts(MAX_FRAMES_IN_FLIGHT, chunkComputeDescriptorSetLayout);
   chunkComputeDescriptorSets = device.allocateDescriptorSets(
       vk::DescriptorSetAllocateInfo{.descriptorPool = descriptorPool,
                                     .descriptorSetCount = static_cast<uint32_t>(computeLayouts.size()),
                                     .pSetLayouts = computeLayouts.data()});
 
-  const vk::DeviceSize coordinateBufferSize = sizeof(world::ChunkLod) * MAX_HORIZONTAL_CHUNK_COUNT;
-  for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
-    std::array<vk::DescriptorBufferInfo, CHUNK_COMPUTE_BINDINGS> bufferInfos{{
-        // 34 = HEIGHT_STRIDE (CHUNK_SIZE + 2) in createChunkBuffers.
-        {.buffer = chunkHeightBuffer, .offset = 0, .range = sizeof(int32_t) * MAX_HORIZONTAL_CHUNK_COUNT * 34u * 34u},
-        {.buffer = chunkCoordinateBuffers[i], .offset = 0, .range = coordinateBufferSize},
-        {.buffer = quadBuffer, .offset = 0, .range = sizeof(uint64_t) * MAX_QUAD_COUNT},
-        {.buffer = chunkOffsetBuffer, .offset = 0, .range = sizeof(uint64_t) * MAX_QUAD_COUNT},
+  for (size_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+    // Indexed by binding (chunk_compute.slang [[vk::binding(n, 0)]]).
+    const std::array<vk::DescriptorBufferInfo, CHUNK_COMPUTE_BINDINGS> bufferInfos{{
+        {.buffer = chunkHeightBuffer, .offset = 0, .range = CHUNK_HEIGHT_BUFFER_BYTES},
+        {.buffer = chunkCoordinateBuffers[frame], .offset = 0, .range = CHUNK_COORDINATE_BUFFER_BYTES},
+        {.buffer = quadBuffer, .offset = 0, .range = QUAD_BUFFER_BYTES},
+        {.buffer = chunkOffsetBuffer, .offset = 0, .range = QUAD_BUFFER_BYTES},
         {.buffer = quadCountBuffer, .offset = 0, .range = 2u * sizeof(uint32_t)},
         {.buffer = chunkWorkBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = quadClusterBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = smoothHeightBuffer, .offset = 0, .range = vk::WholeSize},
-        {.buffer = chunkNeighborLodBuffers[i], .offset = 0, .range = sizeof(uint32_t) * MAX_HORIZONTAL_CHUNK_COUNT},
-        {.buffer = columnListBuffers[i], .offset = 0, .range = vk::WholeSize},
-        {.buffer = retireListBuffers[i], .offset = 0, .range = vk::WholeSize},
+        {.buffer = chunkNeighborLodBuffers[frame],
+         .offset = 0,
+         .range = sizeof(uint32_t) * MAX_HORIZONTAL_CHUNK_COUNT},
+        {.buffer = columnListBuffers[frame], .offset = 0, .range = vk::WholeSize},
+        {.buffer = retireListBuffers[frame], .offset = 0, .range = vk::WholeSize},
         {.buffer = quadCompactBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = workPoolBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = freeWorkSlotBuffer, .offset = 0, .range = vk::WholeSize},
@@ -749,13 +684,13 @@ void VulkanEngine::createDescriptorSets() {
         {.buffer = slotOwnerBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = relocationScratchBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = waterClusterBuffer, .offset = 0, .range = vk::WholeSize},
-        {.buffer = overrideIndexBuffers[i], .offset = 0, .range = vk::WholeSize},
+        {.buffer = overrideIndexBuffers[frame], .offset = 0, .range = vk::WholeSize},
         {.buffer = overridePageBuffer, .offset = 0, .range = vk::WholeSize},
         {.buffer = mcTablesBuffer, .offset = 0, .range = vk::WholeSize}, // chunk_compute_mc.slang McTables
     }};
     std::array<vk::WriteDescriptorSet, CHUNK_COMPUTE_BINDINGS> writes{};
     for (uint32_t binding = 0; binding < writes.size(); ++binding) {
-      writes[binding] = {.dstSet = chunkComputeDescriptorSets[i],
+      writes[binding] = {.dstSet = chunkComputeDescriptorSets[frame],
                          .dstBinding = binding,
                          .dstArrayElement = 0,
                          .descriptorCount = 1,
@@ -809,10 +744,8 @@ void VulkanEngine::createTaaDescriptorSets() {
   device.updateDescriptorSets(depthWrites, {});
 }
 
-[[nodiscard]] vk::raii::ShaderModule VulkanEngine::createShaderModule(const std::vector<char> &code) const {
-  vk::ShaderModuleCreateInfo createInfo{.codeSize = code.size(),
-                                        .pCode = reinterpret_cast<const uint32_t *>(code.data())};
-  vk::raii::ShaderModule shaderModule{device, createInfo};
-
-  return shaderModule;
+vk::raii::ShaderModule VulkanEngine::createShaderModule(const std::vector<char> &code) const {
+  const vk::ShaderModuleCreateInfo createInfo{.codeSize = code.size(),
+                                              .pCode = reinterpret_cast<const uint32_t *>(code.data())};
+  return vk::raii::ShaderModule(device, createInfo);
 }

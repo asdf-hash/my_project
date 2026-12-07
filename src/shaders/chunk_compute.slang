@@ -3,6 +3,7 @@
 #ifndef TERRAIN_MC
 #define TERRAIN_MC 0
 #endif
+#include "gpu_shared.hlsl"
 #define VEG_WORLD_SALT dispatchParams.worldSalt // hashCell's world salt (vegetation_shared.hlsl)
 #include "terrain_noise.hlsl" // the Default heights, and perlinFbm for every type's layer dither
 #if TERRAIN_MC
@@ -15,89 +16,37 @@ static const uint MC_PERM_WORDS = 4480u;
 #include "mc_terrain.hlsl"
 #endif
 
-static const uint CHUNK_SIZE = 32u;
-static const uint HEIGHT_STRIDE = 34u;
-static const uint HEIGHTS_PER_CHUNK = HEIGHT_STRIDE * HEIGHT_STRIDE;
-static const uint MAX_QUAD_COUNT = 1u << 24u;
-// world::kMinTerrainHeight / kMaxTerrainHeight.
-static const int MIN_TERRAIN_HEIGHT = -400;
-static const int MAX_TERRAIN_HEIGHT = 1100;
-// world::kSeaLevel. The GPU clipmap draws only the ocean surface: one +Y quad per column into WaterClusters.
-static const int SEA_LEVEL = 0;
-// Most vertical chunks one column can need (LOD 0 over the whole envelope): world::kMaxColumnChunks.
-static const uint MAX_COLUMN_CHUNKS = 48u;
+static const uint HEIGHTS_PER_CHUNK = HEIGHT_GRID_STRIDE * HEIGHT_GRID_STRIDE;
 static const uint INVALID_WORK_SLOT = 0xffffffffu;
-// generateHeights groups per column: 16 interior tiles + 3 border lines.
-static const uint HEIGHT_GROUPS = 19u;
-static const uint GROUP_LIMIT = 65535u;
-// WorkPool layout (ints), matching renderer.cpp: free-stack top, work slot high water, ChunkWork entries this remesh,
-// overflow flag, then the indirect arguments finalizeWork writes (each 3 ints, 16-byte aligned) with the
-// relocation counters (collectRelocations) in the gaps.
-static const uint WORK_POOL_FREE_TOP = 0u;
-static const uint WORK_POOL_HIGH_WATER = 1u;
-static const uint WORK_POOL_NEW_WORK = 2u;
-static const uint WORK_POOL_OVERFLOW = 3u;
-static const uint WORK_POOL_MESH_ARGS = 4u;    // meshColumns: (16 tiles, items folded into y / z)
-static const uint WORK_POOL_HOLES = 7u;        // free slots below the live count
-static const uint WORK_POOL_COMPACT_ARGS = 8u; // compactQuads: (16 clusters, work slots folded into y / z)
-static const uint WORK_POOL_MOVERS = 11u;      // live slots at or above the live count
-static const uint WORK_POOL_TASK_ARGS = 12u;   // drawMeshTasksIndirectEXT over the GPU clipmap's clusters
+// WorkPool layout: WORK_POOL_* in gpu_constants.hlsl.
 
-// Layer tops and their per-column boundary shift in blocks (transitionDither) for ragged layer bands; the beach line is
-// not dithered. Per world type: worldgen::Layers in world_gen.cpp.
+// Layer tops and their per-column dither for this build's world type (gpu_constants.hlsl; worldgen::Layers).
 #if TERRAIN_MC
-// Minecraft (vanilla y - 63): sand to 2, grass to 67 (vanilla ~130), stone to 105 (~168), snow above.
-static const int TRANSITION_HEIGHTS[3] = { 2, 67, 105 };
-static const float TRANSITION_DITHER[3] = { 0.0f, 6.0f, 6.0f };
+#define TRANSITION_HEIGHTS MC_TRANSITION_HEIGHTS
+#define TRANSITION_DITHER MC_TRANSITION_DITHER
 #else
-// Default: sand to 2 (beaches), grass to 320, stone to 600, snow above.
-static const int TRANSITION_HEIGHTS[3] = { 2, 320, 600 };
-static const float TRANSITION_DITHER[3] = { 0.0f, 40.0f, 40.0f };
+#define TRANSITION_HEIGHTS DEFAULT_TRANSITION_HEIGHTS
+#define TRANSITION_DITHER DEFAULT_TRANSITION_DITHER
 #endif
-static const int heightCount = TRANSITION_HEIGHTS.getCount();
-static const float DITHER_WAVELENGTH = 160.0f;
-// Blocks of filler (dirt under grass) between a column's top block and its deep block (stone).
-static const int FILLER_DEPTH = 3;
-static const uint SEED_DITHER = 0x4cf5ad43u;
-static const uint SEED_DITHER_WHITE = 0x2545f491u;
-// Edges next to CPU-meshed columns (world::kNeighborCpuFlag) floor border heights from height - CPU_SEAM_BIAS
-// (world::kCpuSeamBias), so ulp differences between the noise ports can only lengthen a hidden seam wall.
-static const uint NEIGHBOR_CPU_FLAG = 0x8u;
-static const float CPU_SEAM_BIAS = 0.02f;
+static const int TRANSITION_COUNT = TRANSITION_HEIGHTS.getCount();
 
-struct DispatchParams {
-  uint horizontalChunkCount; // entries in ColumnList (new columns this remesh)
-  uint retireCount;          // entries in RetireList (column slots that left)
-  uint workPoolCapacity;     // work slots in FreeWorkSlots / Clusters (initWorkPool)
-  uint oceanBlock;           // block ID of the ocean surface quads
-  // Block ID per height layer, from world::kTerrainLayerBlocks (one more entry than TRANSITION_HEIGHTS), and the
-  // block used below a column's top block (world::kTerrainLayerFillerBlocks).
-  uint4 layerBlocks;
-  uint4 layerFillerBlocks;
-  uint4 layerDeepBlocks;  // world::kTerrainLayerDeepBlocks, deeper than FILLER_DEPTH below the top
-  // Dispatches with more items than the Z group limit (65535) run in batches; the item is groupID.z + zBase.
-  uint zBase;
-  uint logBlock;    // world::kTreeLogBlock
-  uint leavesBlock; // world::kTreeLeavesBlock
-  uint overrideMask; // OverrideIndex capacity - 1 (a power of two); 0: no edited voxels anywhere
-  uint worldSalt;    // vegetation::gWorldSalt: XORed into every hashCell seed
-};
-
-// Heights for one 8x8 meshColumns group plus a 1-column border (AO and neighbor faces reach +-1).
-static const uint TILE_SIZE = 10u;
+// meshColumns: one 8x8 group of lanes per tile of columns, one lane per column.
+static const uint MESH_TILE_SIDE = 8u;
+static const uint MESH_LANES = MESH_TILE_SIDE * MESH_TILE_SIDE;
+// Heights for one meshColumns group plus a 1-column border (AO and neighbor faces reach +-1).
+static const uint TILE_SIZE = MESH_TILE_SIDE + 2u;
 static const int NO_MATERIAL_HEIGHT = int(0x80000000u);
-// Bit 9 of a block ID marks a non-opaque block (blocks::kNonOpaqueBit), drawn in the alpha cutout pass.
-static const uint NON_OPAQUE_BLOCK_BIT = 0x200u;
 
 // Prefix-sum total per wave (up to 8 waves of 8+ lanes) and packed direction pair.
 groupshared uint scanValues[8u * 3u];
 // Top face of each column in the group (index lane): height and merge key (see topFaceKey), for greedy merging.
-groupshared int topFaceHeight[64];
-groupshared uint topFaceKey[64];
+groupshared int topFaceHeight[MESH_LANES];
+groupshared uint topFaceKey[MESH_LANES];
 // Length of the x-merged top face run starting at each lane (0: none starts there), for merging runs along z.
-groupshared uint topRunLength[64];
-groupshared uint waterRunLength[64]; // ocean surface: x-run length at a run's first lane, else 0
-groupshared uint waterFlag[64];      // ocean surface on this lane's column
+groupshared uint topRunLength[MESH_LANES];
+// The GPU clipmap draws only the ocean surface: one +Y quad per column into WaterClusters.
+groupshared uint waterRunLength[MESH_LANES]; // ocean surface: x-run length at a run's first lane, else 0
+groupshared uint waterFlag[MESH_LANES];      // ocean surface on this lane's column
 groupshared uint waterQuadCount;
 groupshared uint waterOutputBase;
 // Any lane emitted tree faces (sets the cluster's cutout flag when a tree block is non-opaque).
@@ -109,20 +58,21 @@ groupshared uint groupOutputBase;
 groupshared int heightTile[TILE_SIZE * TILE_SIZE];
 // Trees over each column of the group (index lane), in this LOD's cells (see computeTreeColumn): log cells
 // [treeLogLo, treeLogHi), leaf cells treeLeafBase + i for each bit i of treeLeafMask.
-groupshared int treeLogLo[64];
+groupshared int treeLogLo[MESH_LANES];
+groupshared int treeLogHi[MESH_LANES];
+groupshared int treeLeafBase[MESH_LANES];
+groupshared uint treeLeafMask[MESH_LANES];
 // LOD 0-3: the tree slots of the regions the tile covers (stageTreeSlots; treeSlotHeight 0 = no tree). Ground, in
 // blocks: LOD 0 the trunk column's height, LOD 1-3 a full-octave sample at the trunk.
-groupshared int treeSlotTrunkX[64];
-groupshared int treeSlotTrunkZ[64];
-groupshared int treeSlotGround[64];
-groupshared int treeSlotHeight[64];
-groupshared uint treeSlotShape[64];
-groupshared int treeLogHi[64];
-groupshared int treeLeafBase[64];
-groupshared uint treeLeafMask[64];
+groupshared int treeSlotTrunkX[MESH_LANES];
+groupshared int treeSlotTrunkZ[MESH_LANES];
+groupshared int treeSlotGround[MESH_LANES];
+groupshared int treeSlotHeight[MESH_LANES];
+groupshared uint treeSlotShape[MESH_LANES];
 
+// ChunkComputeParams: gpu_shared.hlsl.
 [[vk::push_constant]]
-ConstantBuffer<DispatchParams> dispatchParams;
+ConstantBuffer<ChunkComputeParams> dispatchParams;
 
 [[vk::binding(0, 0)]]
 RWStructuredBuffer<int> HeightBuffer;
@@ -141,14 +91,6 @@ RWStructuredBuffer<uint> QuadCount;
 RWStructuredBuffer<int4> ChunkWork;
 // One record per meshColumns group (8x8 columns of one chunk), indexed workSlot * 16 + tile. The group's quads
 // are stored as six contiguous runs by direction: +Y, -X, +X, -Z, +Z, -Y. Read by taskMain in task.slang.
-struct QuadCluster {
-  uint base;
-  uint counts01; // +Y | -X << 16
-  uint counts23; // +X | -Z << 16
-  uint counts45; // +Z | -Y << 16
-  float4 boundsMin;
-  float4 boundsMax;
-};
 [[vk::binding(6, 0)]]
 RWStructuredBuffer<QuadCluster> Clusters;
 // Smooth terrain mode (slang.slang smoothLodVertMain): per column slot, the same 34x34 padded grid as HeightBuffer,
@@ -217,7 +159,9 @@ static const uint OVERRIDE_MAX_PROBES = 64u;
  * @param x Padded column-local x (0 = the -X border).
  * @param z Padded column-local z (0 = the -Z border).
  */
-uint heightIndex(uint columnIndex, uint x, uint z) { return columnIndex * HEIGHTS_PER_CHUNK + z * HEIGHT_STRIDE + x; }
+uint heightIndex(uint columnIndex, uint x, uint z) {
+  return columnIndex * HEIGHTS_PER_CHUNK + z * HEIGHT_GRID_STRIDE + x;
+}
 
 /**
  * Stored height at a chunk-local cell (-1..32 reaches the border), in this LOD's cells.
@@ -262,7 +206,9 @@ uint findOverride(uint lod, int cellX, int cellZ, int chunkY, out int width, out
 }
 
 /** Id of cell `index` of a page (two 16-bit ids per word). */
-uint overrideId(uint page, int index) { return (OverridePages[page + uint(index) / 2u] >> ((uint(index) & 1u) * 16u)) & 0xffffu; }
+uint overrideId(uint page, int index) {
+  return (OverridePages[page + uint(index) / 2u] >> ((uint(index) & 1u) * 16u)) & 0xffffu;
+}
 
 /**
  * Height from the group's staged heightTile.
@@ -301,7 +247,9 @@ uint vertexAo(bool sideA, bool sideB, bool corner) {
  * @return dither in [-1, 1].
  */
 float transitionDither(int worldX, int worldZ, int lodScale) {
-  const float wiggle = perlinFbm(float2(float(worldX), float(worldZ)), DITHER_WAVELENGTH, 2u, SEED_DITHER, lodScale).x;
+  const float2 position = float2(float(worldX), float(worldZ));
+  const float wiggle = perlinFbm(position, DITHER_WAVELENGTH, 2u, SEED_DITHER, lodScale).x;
+  // The hash's top 24 bits as -1..1.
   const float speckle = float(hashCell(int2(worldX, worldZ), SEED_DITHER_WHITE) >> 8u) * (2.0f / 16777216.0f) - 1.0f;
   return clamp(0.65f * wiggle + 0.35f * speckle, -1.0f, 1.0f);
 }
@@ -344,7 +292,9 @@ float treeGroundGrad(uint columnIndex, int4 chunkCoord, int worldX, int worldZ, 
 }
 
 /** Dithered world height of layer boundary i. */
-int transitionHeight(uint i, float dither) { return TRANSITION_HEIGHTS[i] + int(round(dither * TRANSITION_DITHER[i])); }
+int transitionHeight(uint i, float dither) {
+  return TRANSITION_HEIGHTS[i] + int(round(dither * TRANSITION_DITHER[i]));
+}
 
 /**
  * Depth of a cell's top block below the column's top block. Using the cell's top block (not its bottom) keeps
@@ -367,15 +317,16 @@ int cellDepthBelowTop(int cellsBelowTop, int scale) {
 uint selectBlockType(int worldY, float dither, int depthBelowTop) {
   uint layerId = 0;
   [unroll]
-  for (uint i = 0u; i < uint(heightCount); i++) {
+  for (uint i = 0u; i < uint(TRANSITION_COUNT); i++) {
     layerId += int(worldY >= transitionHeight(i, dither));
   }
 
-  const uint layer = min(heightCount, layerId);
+  const uint layer = min(TRANSITION_COUNT, layerId);
   if (depthBelowTop == 0) {
     return dispatchParams.layerBlocks[layer];
   }
-  return depthBelowTop <= FILLER_DEPTH ? dispatchParams.layerFillerBlocks[layer] : dispatchParams.layerDeepBlocks[layer];
+  const bool filler = depthBelowTop <= FILLER_DEPTH;
+  return filler ? dispatchParams.layerFillerBlocks[layer] : dispatchParams.layerDeepBlocks[layer];
 }
 
 /**
@@ -386,7 +337,7 @@ uint selectBlockType(int worldY, float dither, int depthBelowTop) {
 bool isNearLayerTransition(int blockWorldY, int scale, float dither) {
   bool nearTransition = false;
   [unroll]
-  for (uint i = 0u; i < uint(heightCount); ++i) {
+  for (uint i = 0u; i < uint(TRANSITION_COUNT); ++i) {
     const int transition = transitionHeight(i, dither);
     nearTransition |= blockWorldY >= transition - scale && blockWorldY < transition + scale;
   }
@@ -507,22 +458,24 @@ void writeQuad(uint outputIndex, uint x, uint y, uint z, uint normalIndex, uint 
   if (outputIndex >= MAX_QUAD_COUNT) {
     return;
   }
-  uint packed = (x & 0x1fu) | ((y & 0x1fu) << 5u) | ((z & 0x1fu) << 10u) | ((normalIndex & 0x7u) << 15u);
-  packed |= ao << 18u;
-  packed |= ((length - 1u) & 0x1fu) << 26u;
-  // Texture rotation is chosen per cell in fragMain, so merged faces don't share one. Bits 26-28: width - 1.
+  uint packed = ((x & QUAD_CELL_MASK) << QUAD_X_SHIFT) | ((y & QUAD_CELL_MASK) << QUAD_Y_SHIFT) |
+                ((z & QUAD_CELL_MASK) << QUAD_Z_SHIFT) | ((normalIndex & QUAD_NORMAL_MASK) << QUAD_NORMAL_SHIFT);
+  packed |= ao << QUAD_AO_SHIFT;
+  packed |= ((length - 1u) & QUAD_LENGTH_MASK) << QUAD_LENGTH_SHIFT;
+  // Texture rotation is chosen per cell in fragMain, so merged faces don't share one.
   const uint lod = uint(chunkCoord.z) & 0x7u;
   // Skylight 15 at every corner: heightmap terrain has no overhangs, so every face sees open sky. Once GPU chunks
   // hold voxels (3D noise, edited LODs), compute real levels with cpu_light.cpp's rules.
-  const uint metadata = blockType | (0xffffu << 10u) | (((width - 1u) & 0x7u) << 26u) | (lod << 29u);
+  const uint metadata = blockType | (QUAD_LIGHT_MASK << QUAD_LIGHT_SHIFT) |
+                        (((width - 1u) & QUAD_WIDTH_MASK) << QUAD_WIDTH_SHIFT) | (lod << QUAD_LOD_SHIFT);
   QuadBuffer[outputIndex] = (uint64_t(metadata) << 32u) | uint64_t(packed);
 
   const int worldX = chunkCoord.x * int(CHUNK_SIZE);
   const int worldZ = chunkCoord.y * int(CHUNK_SIZE);
-  const uint64_t offsetX = uint64_t(uint(worldX) & 0x00ffffffu);
-  const uint64_t offsetZ = uint64_t(uint(worldZ) & 0x00ffffffu) << 24u;
-  const uint64_t offsetY = uint64_t(uint(chunkY) & 0x1fffu) << 48u;
-  const uint64_t packedLod = uint64_t(chunkCoord.z & 0x7) << 61u;
+  const uint64_t offsetX = uint64_t(uint(worldX) & CHUNK_OFFSET_XZ_MASK);
+  const uint64_t offsetZ = uint64_t(uint(worldZ) & CHUNK_OFFSET_XZ_MASK) << CHUNK_OFFSET_Z_SHIFT;
+  const uint64_t offsetY = uint64_t(uint(chunkY) & CHUNK_OFFSET_Y_MASK) << CHUNK_OFFSET_Y_SHIFT;
+  const uint64_t packedLod = uint64_t(chunkCoord.z & 0x7) << CHUNK_OFFSET_LOD_SHIFT;
   ChunkOffsets[outputIndex] = offsetX | offsetZ | offsetY | packedLod;
 }
 
@@ -533,14 +486,16 @@ void writeQuad(uint outputIndex, uint x, uint y, uint z, uint normalIndex, uint 
 static const uint SIDE_RUN_SLOTS = 4u;
 static const uint SIDE_RUN_VALID = 1u << 28u;
 // [direction][lane][slot]: SIDE_RUN_VALID | first row (chunk-local) | (length - 1) << 5 | block << 10 | AO << 20.
-groupshared uint sideRunDescs[4u * 64u * SIDE_RUN_SLOTS];
+groupshared uint sideRunDescs[4u * MESH_LANES * SIDE_RUN_SLOTS];
 
 static const uint SIDE_MODE_RECORD = 0u; // store this lane's run descriptors
 static const uint SIDE_MODE_COUNT = 1u;  // count the quads this lane emits
 static const uint SIDE_MODE_WRITE = 2u;  // write them
 
 /** sideRunDescs index of a lane's run slot. */
-uint sideRunSlot(uint direction, uint lane, uint slot) { return (direction * 64u + lane) * SIDE_RUN_SLOTS + slot; }
+uint sideRunSlot(uint direction, uint lane, uint slot) {
+  return (direction * MESH_LANES + lane) * SIDE_RUN_SLOTS + slot;
+}
 
 /** Whether a lane recorded exactly this run descriptor in any slot. */
 bool laneHasSideRun(uint direction, uint lane, uint desc) {
@@ -568,8 +523,8 @@ struct SideMergeAxis {
  * @param desc Run descriptor (sideRunDesc).
  * @return quads emitted (COUNT / WRITE): 0 when the previous column along the axis covers it, else 1; 0 for RECORD.
  */
-uint sideRun(uint mode, uint direction, uint lane, SideMergeAxis axis, uint runIndex, uint desc, uint outputIndex, uint x,
-             uint z, uint normalIndex, int chunkY, int4 chunkCoord) {
+uint sideRun(uint mode, uint direction, uint lane, SideMergeAxis axis, uint runIndex, uint desc, uint outputIndex,
+             uint x, uint z, uint normalIndex, int chunkY, int4 chunkCoord) {
   if (mode == SIDE_MODE_RECORD) {
     if (runIndex < SIDE_RUN_SLOTS) {
       sideRunDescs[sideRunSlot(direction, lane, runIndex)] = desc;
@@ -688,7 +643,7 @@ int columnTopBlocks(int worldX, int worldZ, int scale, float bias) {
 /**
  * Height to store for a padded cell of a column.
  *
- * @param localX Padded column-local x (0 and HEIGHT_STRIDE - 1 are borders).
+ * @param localX Padded column-local x (0 and HEIGHT_GRID_STRIDE - 1 are borders).
  * @param localZ Padded column-local z.
  * @param surface Receives the float surface height at the cell's corner, in blocks (unclamped by neighbor LODs).
  * @return height in the tile's cells, clamped to the envelope floor.
@@ -702,8 +657,8 @@ int columnCellHeight(uint columnIndex, uint localX, uint localZ, out float surfa
 
   // Edge border cells (not corners, which only feed AO) take the lowest neighbour-LOD top along the edge, so seam
   // walls reach the neighbour's real surface; extra wall height hides inside the neighbour's terrain.
-  const bool borderX = localX == 0u || localX == HEIGHT_STRIDE - 1u;
-  const bool borderZ = localZ == 0u || localZ == HEIGHT_STRIDE - 1u;
+  const bool borderX = localX == 0u || localX == HEIGHT_GRID_STRIDE - 1u;
+  const bool borderZ = localZ == 0u || localZ == HEIGHT_GRID_STRIDE - 1u;
   int cells;
   if (borderX != borderZ) {
     const uint edge = borderX ? (localX == 0u ? 0u : 1u) : (localZ == 0u ? 2u : 3u);
@@ -1104,14 +1059,14 @@ void generateHeights(uint3 groupThreadID: SV_GroupThreadID, uint3 groupID: SV_Gr
     localZ = 1u + (group >> 2u) * 8u + groupThreadID.y;
   } else {
     const uint border = (group - 16u) * 64u + lane;
-    if (border >= 4u * HEIGHT_STRIDE - 4u) {
+    if (border >= 4u * HEIGHT_GRID_STRIDE - 4u) {
       active = false;
-    } else if (border < 2u * HEIGHT_STRIDE) {
-      localX = border % HEIGHT_STRIDE;
-      localZ = border < HEIGHT_STRIDE ? 0u : HEIGHT_STRIDE - 1u;
+    } else if (border < 2u * HEIGHT_GRID_STRIDE) {
+      localX = border % HEIGHT_GRID_STRIDE;
+      localZ = border < HEIGHT_GRID_STRIDE ? 0u : HEIGHT_GRID_STRIDE - 1u;
     } else {
-      const uint along = border - 2u * HEIGHT_STRIDE; // 0 .. 2 * 32 - 1
-      localX = along < CHUNK_SIZE ? 0u : HEIGHT_STRIDE - 1u;
+      const uint along = border - 2u * HEIGHT_GRID_STRIDE; // 0 .. 2 * 32 - 1
+      localX = along < CHUNK_SIZE ? 0u : HEIGHT_GRID_STRIDE - 1u;
       localZ = 1u + along % CHUNK_SIZE;
     }
   }
@@ -1340,7 +1295,7 @@ uint voxelKind(uint id) {
   if (id == dispatchParams.oceanBlock) {
     return 3u;
   }
-  return (id & NON_OPAQUE_BLOCK_BIT) == 0u ? 1u : 2u;
+  return (id & NON_OPAQUE_BIT) == 0u ? 1u : 2u;
 }
 
 /** Whether tile column (tx, tz) (0..9) has an opaque cell at chunk-local y (-1..32). */
@@ -1438,8 +1393,8 @@ static const uint VOXEL_MODE_RECORD = 0u;
 static const uint VOXEL_MODE_COUNT = 1u;
 static const uint VOXEL_MODE_WRITE = 2u;
 
-groupshared uint voxelLevelKey[64];
-groupshared uint voxelLevelRun[64];
+groupshared uint voxelLevelKey[MESH_LANES];
+groupshared uint voxelLevelRun[MESH_LANES];
 groupshared uint voxelFlatLevels[3]; // levels with +Y / -Y / ocean surface faces anywhere in the tile
 
 // What one lane needs to evaluate its own column's faces.
@@ -1598,7 +1553,7 @@ void meshVoxelTile(uint lane, uint2 thread, uint tileX, uint tileZ, uint cluster
                    int4 chunkCoord, uint columnIndex, int2 tileOrigin) {
   const int chunkBottom = chunkY * int(CHUNK_SIZE);
   // Masks of the 10x10 columns.
-  for (uint c = lane; c < TILE_SIZE * TILE_SIZE; c += 64u) {
+  for (uint c = lane; c < TILE_SIZE * TILE_SIZE; c += MESH_LANES) {
     const int lx = tileOrigin.x + int(c % TILE_SIZE);
     const int lz = tileOrigin.y + int(c / TILE_SIZE);
     const VoxelPages pages = voxelPages(chunkCoord, lx, lz, chunkY);
@@ -1651,8 +1606,9 @@ void meshVoxelTile(uint lane, uint2 thread, uint tileX, uint tileZ, uint cluster
   l.tz = int(l.z) - tileOrigin.y;
   l.pages = voxelPages(chunkCoord, int(l.x), int(l.z), chunkY);
   l.height = tileHeight(tileOrigin, int(l.x), int(l.z));
-  l.dither = transitionDither(chunkCoord.x * int(CHUNK_SIZE) + int(l.x) * chunkCoord.w + chunkCoord.w / 2,
-                              chunkCoord.y * int(CHUNK_SIZE) + int(l.z) * chunkCoord.w + chunkCoord.w / 2, chunkCoord.w);
+  const int halfCell = chunkCoord.w / 2;
+  l.dither = transitionDither(chunkCoord.x * int(CHUNK_SIZE) + int(l.x) * chunkCoord.w + halfCell,
+                              chunkCoord.y * int(CHUNK_SIZE) + int(l.z) * chunkCoord.w + halfCell, chunkCoord.w);
   l.chunkY = chunkY;
   l.chunkCoord = chunkCoord;
   l.tileOrigin = tileOrigin;
@@ -1762,7 +1718,7 @@ void meshVoxelTile(uint lane, uint2 thread, uint tileX, uint tileZ, uint cluster
  * the ocean surface, written as one QuadCluster (six direction runs) plus one WaterClusters entry. Dispatched
  * indirectly (finalizeWork) as (16 tiles, items folded into y / z).
  */
-[numthreads(8, 8, 1)]
+[numthreads(MESH_TILE_SIDE, MESH_TILE_SIDE, 1)]
 [shader("compute")]
 void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadID) {
   const uint item = groupID.y + groupID.z * GROUP_LIMIT;
@@ -1784,12 +1740,12 @@ void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadI
   // Any wave size from 8 to 64 lanes (NVIDIA 32, AMD 32/64, Intel 8/16); waves are assigned in thread order.
   const uint waveLanes = WaveGetLaneCount();
   const uint waveIndex = lane / waveLanes;
-  const uint waveCount = 64u / waveLanes;
+  const uint waveCount = MESH_LANES / waveLanes;
 
   // Stage heights (+1 border); AO and neighbour faces read only the tile. The early return is group-uniform, so
   // every thread reaches the barriers.
   const int2 tileOrigin = int2(int(tileX * 8u) - 1, int(tileZ * 8u) - 1);
-  for (uint i = lane; i < TILE_SIZE * TILE_SIZE; i += 64u) {
+  for (uint i = lane; i < TILE_SIZE * TILE_SIZE; i += MESH_LANES) {
     heightTile[i] = sampleHeight(columnIndex, tileOrigin.x + int(i % TILE_SIZE), tileOrigin.y + int(i / TILE_SIZE));
   }
   stageTreeSlots(lane, tileX, tileZ, columnIndex, ChunkCoords[columnIndex]);
@@ -1821,8 +1777,10 @@ void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadI
   // also publishes the tree columns staged above.
   if (dispatchParams.overrideMask != 0u) {
     const int4 coord = ChunkCoords[columnIndex];
-    for (uint c = lane; c < TILE_SIZE * TILE_SIZE; c += 64u) {
-      const VoxelPages pages = voxelPages(coord, tileOrigin.x + int(c % TILE_SIZE), tileOrigin.y + int(c / TILE_SIZE), chunkY);
+    for (uint c = lane; c < TILE_SIZE * TILE_SIZE; c += MESH_LANES) {
+      const int cellX = tileOrigin.x + int(c % TILE_SIZE);
+      const int cellZ = tileOrigin.y + int(c / TILE_SIZE);
+      const VoxelPages pages = voxelPages(coord, cellX, cellZ, chunkY);
       if (pages.below != INVALID_PAGE || pages.at != INVALID_PAGE || pages.above != INVALID_PAGE) {
         InterlockedOr(voxelTileFlag, 1u);
       }
@@ -1834,7 +1792,6 @@ void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadI
       return;
     }
   }
-
 
   // Top faces merge along x within the group's 8-column rows: a column whose left neighbour has an identical top
   // face (height, block, AO constant along x) is covered by that neighbour's quad.
@@ -2019,8 +1976,8 @@ void meshColumns(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThreadI
                                dispatchParams.layerDeepBlocks.x | dispatchParams.layerDeepBlocks.y |
                                dispatchParams.layerDeepBlocks.z | dispatchParams.layerDeepBlocks.w;
     const bool treeCutout = groupHasTreeFaces != 0u &&
-                            ((dispatchParams.logBlock | dispatchParams.leavesBlock) & NON_OPAQUE_BLOCK_BIT) != 0u;
-    const bool terrainCutout = (terrainBlocks & NON_OPAQUE_BLOCK_BIT) != 0u && groupQuadCount != 0u;
+                            ((dispatchParams.logBlock | dispatchParams.leavesBlock) & NON_OPAQUE_BIT) != 0u;
+    const bool terrainCutout = (terrainBlocks & NON_OPAQUE_BIT) != 0u && groupQuadCount != 0u;
     cluster.boundsMax = float4(boundsMin + float3(8.0f, float(faceHigh - faceLow), 8.0f) * tileScale,
                                treeCutout || terrainCutout ? 1.0f : 0.0f);
     Clusters[workSlot * 16u + groupID.x] = cluster;
@@ -2202,7 +2159,6 @@ void compactQuads(uint3 groupID: SV_GroupID, uint3 groupThreadID: SV_GroupThread
   }
 }
 
-static const uint COPY_COMPACTED_GROUPS = 1024u;
 /** Copy compactQuads' output back over QuadBuffer / ChunkOffsets (grid-stride over the packed size). */
 [numthreads(256, 1, 1)]
 [shader("compute")]

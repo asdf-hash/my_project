@@ -76,6 +76,14 @@ private:
   };
 
   Hit hitTest(double x, double y) const;
+  /** The visible creative tab under the mouse, if any. */
+  std::optional<int> tabUnderMouse() const;
+  /** A press on the creative tabs or scroller; true when it was one. */
+  bool pressCreativeChrome(int button);
+  /** A press on a slot with nothing carried: pickup, quick move or clone. */
+  void pressEmptyHanded(const Hit &hit, int button, bool shift, bool doubleClick);
+  /** A press while carrying a stack: collect on double-click, else start a drag. */
+  void pressCarrying(const Hit &hit, int button, bool doubleClick);
   /** Item at a creative grid cell (scroll applied), or empty. */
   ItemStack gridItem(int cell) const;
   int gridRows() const;

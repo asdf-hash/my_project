@@ -5,6 +5,7 @@
 // pixels (screen pixels / guiScale), y down, like Minecraft's GuiGraphics.
 
 #include "item_stack.hpp"
+#include "shaders/gpu_constants.hlsl"
 
 #include <array>
 #include <cstdint>
@@ -30,7 +31,11 @@ struct Quad {
 };
 static_assert(sizeof(Quad) == 64);
 
-enum QuadKind : std::uint32_t { kSprite = 0, kFill = 1, kBlockIcon = 2 };
+enum QuadKind : std::uint32_t {
+  kSprite = gpu::GUI_KIND_SPRITE,
+  kFill = gpu::GUI_KIND_FILL,
+  kBlockIcon = gpu::GUI_KIND_BLOCK_ICON
+};
 
 // Vanilla sprite scaling (.png.mcmeta "gui.scaling"): stretch (default), tile, or nine_slice.
 enum class Scaling { Stretch, Tile, NineSlice };
@@ -133,6 +138,8 @@ public:
   const std::vector<Quad> &quads() const { return quadList; }
 
 private:
+  /** (x, y, w, h) in GUI pixels as a Quad::rect in screen pixels. */
+  glm::vec4 screenRect(int x, int y, int w, int h) const;
   /** Emit one sprite quad: destination (GUI pixels) and source (texels); tile repeats the source over the quad. */
   void emit(const Sprite &sprite, int x, int y, int w, int h, int u, int v, int sw, int sh, bool tile,
             std::uint32_t color);

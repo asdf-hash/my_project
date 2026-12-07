@@ -1,71 +1,20 @@
-#include "vegetation_shared.hlsl"
-
 // Terrain height field after Big Globe's V6 overworld, without rivers; sea level y = 0. Layers: continental
 // elevation (value noise) shaped by baseProfile, Perlin hills, a land floor at y = 1, mountain ranges along the zero
-// lines of a noise field r, and branching downhill gully erosion. Also compiled as C++ by terrain_cpu.cpp: keep it
-// bit-exact with the CPU port. Layers shorter than two voxels at the LOD scale are skipped.
-// Output stays within [kMinTerrainHeight, kMaxTerrainHeight] in world.hpp.
+// lines of a noise field r, and branching downhill gully erosion. terrain_cpu.cpp is its 8-wide SIMD port, kept
+// bit-exact; tests/terrain_parity_test.cpp compiles this file as C++ and checks that. Layers shorter than two voxels
+// at the LOD scale are skipped. Output stays within [kMinTerrainHeight, kMaxTerrainHeight] in world.hpp.
 
-static const float TERRAIN_MIN_HEIGHT = -400.0f;
-static const float TERRAIN_MAX_HEIGHT = 1100.0f;
+#include "gpu_constants.hlsl"
+#include "terrain_constants.hlsl"
+#include "vegetation_shared.hlsl"
 
-static const float MOUNTAIN_HEIGHT = 900.0f;
-static const float RANGE_WAVELENGTH = 9000.0f;   // spacing of range spines
-static const float RANGE_HALF_WIDTH = 0.2f;      // in units of r: main belt around the spine
-static const float FOOTHILL_HALF_WIDTH = 0.42f;  // in units of r: lower foothills
-static const float FOOTHILL_SHARE = 0.18f;       // fraction of mountain height that is foothills
-static const float REGION_WAVELENGTH = 16000.0f; // regions with and without ranges
-static const float PEAK_WAVELENGTH = 1800.0f;    // peaks and passes along a range
-
-// Land: raw elevation (0..~253) compressed into plains that level off near PLAINS_HEIGHT.
-static const float PLAINS_HEIGHT = 70.0f;
-static const float PLAINS_SCALE = 180.0f;
-
-// Raw elevation shift: land covers about two thirds of the world, and the extra term lifts the coast BEACH_LIFT
-// blocks (land rises PLAINS_HEIGHT / PLAINS_SCALE per unit of elevation there) so beaches sit above sea level.
-static const float BEACH_LIFT = 2.0f;
-static const float ELEVATION_BIAS = 35.0f + BEACH_LIFT * PLAINS_SCALE / PLAINS_HEIGHT;
-
-// Rolling hills on land (4 Perlin octaves, like Minecraft plains scaled 2x), faded out at the shore.
-static const float HILL_WAVELENGTH = 380.0f;
-static const float HILL_HEIGHT = 32.0f;
-static const float HILL_SHORE_FADE = 48.0f; // base height over which hills fade in above sea level
-
-// Ocean floor steps, in raw elevation below sea level (ELEVATION_MAX is the noise's largest magnitude).
-static const float ELEVATION_MAX = 253.0f;
-static const float SHELF_EXTENT = 70.0f; // continental shelf: 0 .. -SHELF_DEPTH, leveling out at its edge
-static const float SHELF_DEPTH = 30.0f;
-static const float SLOPE_EXTENT = 40.0f; // continental slope: steep drop of SLOPE_DEPTH
-static const float SLOPE_DEPTH = 200.0f;
-static const float ABYSS_DEPTH = 40.0f; // abyssal plain: deepens by this much over the rest of the range
-
-// Where the continent layer (wavelength 4096) says land, the surface is smoothly floored at LAND_FLOOR, faded in
-// over COAST_BAND units of continent elevation inland of the coast.
-static const float LAND_FLOOR = 1.0f;
-static const float LAND_FLOOR_SMOOTHING = 4.0f; // blocks over which the floor blends into the surface above it
-static const float COAST_BAND = 24.0f;
-
-static const float EROSION_AMPLITUDE = 128.0f;
-static const float EROSION_MAX_WAVELENGTH = 512.0f;
-static const float EROSION_MIN_WAVELENGTH = 4.0f;
-
-static const uint SEED_ELEVATION = 0x1b873593u;
-static const uint SEED_RANGES = 0xcc9e2d51u;
-static const uint SEED_RANGE_REGIONS = 0x85ebca6bu;
-static const uint SEED_PEAKS = 0xc2b2ae35u;
-static const uint SEED_HILLS = 0xd3a2646cu;
-static const uint SEED_EROSION = 0x27d4eb2fu;
-static const uint SEED_EROSION_STEP = 0x165667b1u;
-static const uint SEED_LAYER_STEP = 0x9e3779b9u;
-
-static const float TAU = 6.28318530718f;
-
-// Deterministic polynomial transcendentals: hardware sin/cos/exp differ across GPU vendors and from the CPU.
-// Must match sinCosPoly / tanhPoly in terrain_cpu.cpp.
-static const float PIO2_1 = 1.5703125f;
-static const float PIO2_2 = 4.837512969970703125e-4f;
-static const float PIO2_3 = 7.54978995489188216e-8f;
-static const float TWO_OVER_PI = 0.636619772367581343f;
+#ifdef __cplusplus
+#define TN_OUT(type) type &
+#define TN_UNROLL
+#else
+#define TN_OUT(type) out type
+#define TN_UNROLL [unroll]
+#endif
 
 /**
  * Sine and cosine via Cody-Waite reduction to [-pi/4, pi/4] and minimax polynomials.
@@ -73,12 +22,13 @@ static const float TWO_OVER_PI = 0.636619772367581343f;
  * @param s Receives sin(x).
  * @param c Receives cos(x).
  */
-void sinCosPoly(float x, out float s, out float c) {
+void sinCosPoly(float x, TN_OUT(float) s, TN_OUT(float) c) {
   const float q = floor(x * TWO_OVER_PI + 0.5f);
   const float r = ((x - q * PIO2_1) - q * PIO2_2) - q * PIO2_3; // |r| <= pi/4
   const float z = r * r;
   const float sr = r + r * z * (-1.6666654611e-1f + z * (8.3321608736e-3f + z * -1.9515295891e-4f));
-  const float cr = 1.0f - 0.5f * z + z * z * (4.166664568298827e-2f + z * (-1.388731625493765e-3f + z * 2.443315711809948e-5f));
+  const float cr =
+      1.0f - 0.5f * z + z * z * (4.166664568298827e-2f + z * (-1.388731625493765e-3f + z * 2.443315711809948e-5f));
   const int quadrant = int(q) & 3;
   s = (quadrant & 1) != 0 ? cr : sr;
   c = (quadrant & 1) != 0 ? sr : cr;
@@ -113,13 +63,12 @@ float expPoly(float x) {
  */
 float tanhPoly(float x) {
   const float a = abs(x);
-  float t;
   if (a < 0.625f) {
     const float z = x * x;
     return x + x * z * ((((-5.70498872745e-3f * z + 2.06390887954e-2f) * z - 5.37397155531e-2f) * z +
                          1.33314422036e-1f) * z - 3.33332819422e-1f);
   }
-  t = 1.0f - 2.0f / (expPoly(2.0f * a) + 1.0f);
+  const float t = 1.0f - 2.0f / (expPoly(2.0f * a) + 1.0f);
   return x < 0.0f ? -t : t;
 }
 
@@ -164,7 +113,7 @@ float3 binaryNoise(float2 worldPos, float wavelength, uint seed) {
  * @return (value, d/dx, d/dz).
  */
 float3 layeredNoise(float2 worldPos, float wavelength, float amplitude, uint layers, uint seed, int lodScale,
-                    out float firstLayer) {
+                    TN_OUT(float) firstLayer) {
   const float minWavelength = 2.0f * float(lodScale);
   float3 sum = 0.0f;
   firstLayer = 0.0f;
@@ -191,9 +140,9 @@ float3 layeredNoise(float2 worldPos, float wavelength, float amplitude, uint lay
  * @return (value in about [-1, 1], d/dx, d/dz), derivatives in world units.
  */
 float3 perlinNoise(float2 worldPos, float wavelength, uint seed) {
-  static const float2 GRADIENTS[8] = { float2(1.0f, 0.0f),        float2(-1.0f, 0.0f),       float2(0.0f, 1.0f),
-                                       float2(0.0f, -1.0f),       float2(0.7071f, 0.7071f),  float2(-0.7071f, 0.7071f),
-                                       float2(0.7071f, -0.7071f), float2(-0.7071f, -0.7071f) };
+  static const float D = PERLIN_DIAGONAL;
+  static const float2 GRADIENTS[8] = { float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+                                       float2(D, D),       float2(-D, D),       float2(D, -D),      float2(-D, -D) };
   const float2 g = worldPos / wavelength;
   const float2 cellFloor = floor(g);
   const int2 cell = int2(cellFloor);
@@ -212,7 +161,7 @@ float3 perlinNoise(float2 worldPos, float wavelength, uint seed) {
   const float value = n00 + u.x * (n10 - n00) + u.y * (n01 - n00) + u.x * u.y * k;
   const float2 gradient = g00 + u.x * (g10 - g00) + u.y * (g01 - g00) + u.x * u.y * (g00 - g10 - g01 + g11) +
                           du * float2(n10 - n00 + u.y * k, n01 - n00 + u.x * k);
-  return float3(value, gradient / wavelength) * 1.4142f;
+  return float3(value, gradient / wavelength) * PERLIN_SCALE;
 }
 
 /**
@@ -269,10 +218,10 @@ float erode(float2 p, float y, float2 grad, float amplitude, int lodScale) {
 
     float4 sines;
     float4 cosines;
-    [unroll]
+    TN_UNROLL
     for (uint corner = 0u; corner < 4u; ++corner) {
       const int2 cornerCell = cell + int2(corner & 1u, corner >> 1u);
-      const float phase = float(hashCell(cornerCell, seed) >> 8u) * (TAU / 16777216.0f);
+      const float phase = float(hashCell(cornerCell, seed) >> 8u) * (TAU / HASH_24_RANGE);
       float sine, cosine;
       sinCosPoly(dot(across, coord - float2(cornerCell)) * TAU + phase, sine, cosine);
       sines[corner] = sine;
@@ -372,13 +321,14 @@ float3 mountainRanges(float2 p, int lodScale) {
  * @param lodScale Voxel size of the chunk being generated, in blocks.
  * @param grad Receives the pre-erosion steering slope (d/dx, d/dz). Approximate (no erosion, sea-floor slope terms,
  *        land floor or clamp) and float, so only for GPU-only decisions (coarse tree LODs).
- * @return surface height, clamped to [TERRAIN_MIN_HEIGHT, TERRAIN_MAX_HEIGHT].
+ * @return surface height, clamped to [MIN_TERRAIN_HEIGHT, MAX_TERRAIN_HEIGHT].
  */
-float sampleTerrainHeightGrad(int worldX, int worldZ, int lodScale, out float2 grad) {
+float sampleTerrainHeightGrad(int worldX, int worldZ, int lodScale, TN_OUT(float2) grad) {
   const float2 p = float2(float(worldX), float(worldZ));
 
   float continentLayer;
-  const float3 elevation = layeredNoise(p, 4096.0f, 153.6f, 5u, SEED_ELEVATION, lodScale, continentLayer);
+  const float3 elevation = layeredNoise(p, ELEVATION_WAVELENGTH, ELEVATION_AMPLITUDE, ELEVATION_LAYERS, SEED_ELEVATION,
+                                        lodScale, continentLayer);
   const float3 base = baseProfile(elevation.x + ELEVATION_BIAS);
   const float3 mountains = mountainRanges(p, lodScale);
 
@@ -391,7 +341,6 @@ float sampleTerrainHeightGrad(int worldX, int worldZ, int lodScale, out float2 g
   // become erosion faults.
   const float2 gradHeight = base.z * elevation.yz + mountains.yz +
                             HILL_HEIGHT * (shore.x * hillNoise.yz + hillNoise.x * shore.y * base.z * elevation.yz);
-
   grad = gradHeight;
 
   const float erosionAmplitude = EROSION_AMPLITUDE * saturate(mountains.x / MOUNTAIN_HEIGHT * 3.0f);
@@ -404,10 +353,9 @@ float sampleTerrainHeightGrad(int worldX, int worldZ, int lodScale, out float2 g
   const float floored = max(eroded, LAND_FLOOR) + floorBlend * floorBlend * LAND_FLOOR_SMOOTHING * 0.25f;
   // Exact floor where landWeight = 1 by selection, not by the blend: drivers may rewrite the blend as
   // eroded + landWeight * (floored - eroded), which lands an ULP under LAND_FLOOR and floors a block lower (pits).
-  const float surface =
-      landWeight >= 1.0f ? floored : floored * landWeight + eroded * (1.0f - landWeight);
+  const float surface = landWeight >= 1.0f ? floored : floored * landWeight + eroded * (1.0f - landWeight);
 
-  return clamp(surface, TERRAIN_MIN_HEIGHT, TERRAIN_MAX_HEIGHT);
+  return clamp(surface, float(MIN_TERRAIN_HEIGHT), float(MAX_TERRAIN_HEIGHT));
 }
 
 /** sampleTerrainHeightGrad without the slope output. */
@@ -415,3 +363,5 @@ float sampleTerrainHeight(int worldX, int worldZ, int lodScale) {
   float2 grad;
   return sampleTerrainHeightGrad(worldX, worldZ, lodScale, grad);
 }
+#undef TN_OUT
+#undef TN_UNROLL

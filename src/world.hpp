@@ -1,16 +1,18 @@
 #pragma once
 
+#include "shaders/gpu_constants.hlsl"
+
 #include <array>
 #include <cstdint>
 #include <string_view>
 
-inline constexpr int CHUNK_SIZE = 32;
+inline constexpr int CHUNK_SIZE = static_cast<int>(gpu::CHUNK_SIZE);
 
 namespace world {
 struct ChunkLod {
-  int32_t x;     // chunk column x, in chunks
-  int32_t z;     // chunk column z, in chunks
-  int32_t lod;   // level of detail; a tile spans `scale` = 1 << lod chunks per axis
+  int32_t x;   // chunk column x, in chunks
+  int32_t z;   // chunk column z, in chunks
+  int32_t lod; // level of detail; a tile spans `scale` = 1 << lod chunks per axis
   int32_t scale;
 
   bool operator==(const ChunkLod &) const = default;
@@ -22,29 +24,23 @@ inline constexpr int32_t kCpuChunkRadius = 8;
 // Camera more than this many chunks above the CPU square's top: the CPU chunks are hidden and the clipmap picks every
 // tile's LOD from distance alone instead of forcing LOD 0 around the square.
 inline constexpr int32_t kCpuHideHeightChunks = 4;
-// Seam border heights are floored from (height - this) on both sides, so a few ulp of CPU/GPU noise disagreement can
-// only lengthen a seam wall, never open a gap. Must match CPU_SEAM_BIAS in chunk_compute.slang.
-inline constexpr float kCpuSeamBias = 0.02f;
-// ClipmapResult::neighborLods: set in an edge's byte when CPU-owned columns lie across it.
-inline constexpr uint32_t kNeighborCpuFlag = 0x8u;
-// Empty cells below this height are ocean. Must match SEA_LEVEL in chunk_compute.slang.
-inline constexpr int32_t kSeaLevel = 0;
-// Conservative world-space envelope of the height function in terrain_noise.hlsl.
-inline constexpr int32_t kMinTerrainHeight = -400;
-inline constexpr int32_t kMaxTerrainHeight = 1100;
-// Most vertical chunks one GPU clipmap column can need (LOD 0 over the whole envelope). Must match MAX_COLUMN_CHUNKS
-// in chunk_compute.slang.
-inline constexpr int32_t kMaxColumnChunks =
-    (kMaxTerrainHeight - 1) / CHUNK_SIZE - (kMinTerrainHeight - CHUNK_SIZE + 1) / CHUNK_SIZE + 1;
-static_assert(kMaxColumnChunks == 48, "update MAX_COLUMN_CHUNKS in chunk_compute.slang");
-// Material layering. Must match TRANSITION_HEIGHTS, TRANSITION_DITHER, DITHER_WAVELENGTH, FILLER_DEPTH and
-// SEED_DITHER* in chunk_compute.slang.
-inline constexpr std::array<int32_t, 3> kTransitionHeights{2, 320, 600};
-inline constexpr std::array<float, 3> kTransitionDither{0.0f, 40.0f, 40.0f};
-inline constexpr float kDitherWavelength = 160.0f;
-inline constexpr int32_t kFillerDepth = 3;
-inline constexpr uint32_t kSeedDither = 0x4cf5ad43u;
-inline constexpr uint32_t kSeedDitherWhite = 0x2545f491u;
+// World layout and material layering, shared with the shaders (shaders/gpu_constants.hlsl).
+inline constexpr float kCpuSeamBias = gpu::CPU_SEAM_BIAS;
+inline constexpr uint32_t kNeighborCpuFlag = gpu::NEIGHBOR_CPU_FLAG;
+inline constexpr int32_t kSeaLevel = gpu::SEA_LEVEL;
+inline constexpr int32_t kMinTerrainHeight = gpu::MIN_TERRAIN_HEIGHT;
+inline constexpr int32_t kMaxTerrainHeight = gpu::MAX_TERRAIN_HEIGHT;
+inline constexpr int32_t kMaxColumnChunks = static_cast<int32_t>(gpu::MAX_COLUMN_CHUNKS);
+// MAX_COLUMN_CHUNKS is a literal for the shaders' array sizes: it must cover LOD 0 over the whole height envelope.
+static_assert(kMaxColumnChunks ==
+              (kMaxTerrainHeight - 1) / CHUNK_SIZE - (kMinTerrainHeight - CHUNK_SIZE + 1) / CHUNK_SIZE + 1);
+// The Default world type's layers (worldgen::Layers).
+inline constexpr std::array<int32_t, 3> kTransitionHeights = std::to_array(gpu::DEFAULT_TRANSITION_HEIGHTS);
+inline constexpr std::array<float, 3> kTransitionDither = std::to_array(gpu::DEFAULT_TRANSITION_DITHER);
+inline constexpr float kDitherWavelength = gpu::DITHER_WAVELENGTH;
+inline constexpr int32_t kFillerDepth = gpu::FILLER_DEPTH;
+inline constexpr uint32_t kSeedDither = gpu::SEED_DITHER;
+inline constexpr uint32_t kSeedDitherWhite = gpu::SEED_DITHER_WHITE;
 // Surface block per height layer, bottom to top (one more entry than TRANSITION_HEIGHTS).
 inline constexpr std::array<std::string_view, 4> kTerrainLayerBlocks{"sand", "grass", "stone", "snow"};
 // The kFillerDepth blocks under a column's top block, per layer.
